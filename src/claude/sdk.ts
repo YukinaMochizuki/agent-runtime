@@ -253,6 +253,19 @@ export function resultError(result: { subtype: string; errors?: unknown }, resum
   return lost ? new LostSessionError(resumeSessionId!, message) : new Error(message);
 }
 
+/**
+ * The error of an `is_error` result: Claude Code's report of an API error (credit too low, a 500, an
+ * overloaded API, ...), which comes as subtype "success" with the error's text as its `result`. Worded as
+ * the SDK words the error it throws for one on a one-shot query, so both paths read the same; the CLI's
+ * `errors`, when it gave some, are added.
+ */
+export function errorResultError(result: { subtype: string; result?: unknown; errors?: unknown }): Error {
+  const text = typeof result.result === "string" && result.result.trim() ? result.result.trim() : null;
+  const errors = Array.isArray(result.errors) ? result.errors.filter((e): e is string => typeof e === "string" && e.length > 0 && e !== text) : [];
+  const why = [text, ...errors].filter(Boolean).join("; ") || `"${result.subtype}" with is_error`;
+  return new Error(`Claude Code returned an error result: ${why}`);
+}
+
 /** The per-turn callbacks a turn's messages are reported through (a subset of `RunClaudeAgentInput`). */
 export type ClaudeTurnCallbacks = Pick<RunClaudeAgentInput, "onToken" | "onTool" | "onToolDraft" | "onSessionId" | "onRateLimit" | "onCompaction" | "onResult">;
 
@@ -271,6 +284,8 @@ export class ClaudeTurn {
    * nothing on it: once a result has arrived, whatever ends the run carries what the turn cost.
    */
   priced = false;
+  /** The error of an is_error result (see `errorResultError`), once one arrived. */
+  error: Error | null = null;
   /** Whether this turn's `result` arrived (success or not). */
   done = false;
   /**
@@ -287,6 +302,11 @@ export class ClaudeTurn {
     private readonly cb: ClaudeTurnCallbacks,
     private readonly model: string,
     private readonly resumeSessionId?: string,
+    /**
+     * `handle` records an is_error result's error in `error` instead of throwing it, because the SDK will
+     * throw its own for it (a one-shot query does; a streaming input that stays open does not).
+     */
+    private readonly opts: { sdkThrowsOnErrorResult?: boolean } = {},
   ) {
     this.usage = { model, costUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 };
     this.translator = new ClaudeStreamTranslator({ onToken: cb.onToken, onTool: cb.onTool, onToolDraft: cb.onToolDraft, onCompaction: cb.onCompaction });
@@ -341,9 +361,16 @@ export class ClaudeTurn {
       };
       this.priced = true;
       this.done = true;
-      if (message.subtype === "success") {
+      const isError = (message as { is_error?: unknown }).is_error === true;
+      if (message.subtype === "success" && !isError) {
         this.text = message.result;
         this.cb.onResult?.({ text: this.text.trim(), backendSessionId: this.sessionId, usage: this.usage });
+      } else if (message.subtype === "success") {
+        // An API error (credit too low, a 500, ...): Claude Code reports it as a "success" result with
+        // is_error set and the error's text as its result. It is NOT the turn's reply: no onResult, and the
+        // turn fails with the usage it had (see `errorResultError`).
+        this.error = withTurnUsage(errorResultError(message), this.usage);
+        if (!this.opts.sdkThrowsOnErrorResult) throw this.error;
       } else {
         // The turn failed, but what it spent is known: the error carries it (adapter.ts usageOfFailedTurn).
         throw withTurnUsage(resultError(message, this.resumeSessionId), this.usage);
@@ -373,11 +400,15 @@ export async function runClaudeAgent(input: RunClaudeAgentInput): Promise<RunCla
     options.abortController = ac;
   }
 
-  const turn = new ClaudeTurn(input, input.model ?? "", input.resumeSessionId);
+  // A one-shot query's SDK throws by itself on an is_error result, and that throw (its message, the usage
+  // `failure` attaches) is what a failed turn has always ended with here, so the turn lets it through.
+  const turn = new ClaudeTurn(input, input.model ?? "", input.resumeSessionId, { sdkThrowsOnErrorResult: true });
   try {
     for await (const message of query({ prompt: claudePrompt(input.prompt), options })) turn.handle(message);
   } catch (e) {
     throw turn.failure(e);
   }
+  // Should an SDK ever stop throwing on one, the is_error result still fails the turn.
+  if (turn.error) throw turn.error;
   return turn.result();
 }

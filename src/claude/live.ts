@@ -34,6 +34,11 @@ import { claudeContentBlocks, claudeQueryOptions, ClaudeTurn, LOST_SESSION_TEXT,
  * between turns: the session is CLOSED (process killed) and the turn rejects with the AbortError all the same.
  * A host tells the two apart by `alive` after the rejection.
  *
+ * A FAILED turn (a non-success `result`, or an API error, which Claude Code reports as a "success" result
+ * with `is_error`: credit too low, a 500, ...) rejects that turn with the turn's usage on the error and never
+ * fires `onResult`; the CLI goes on running, so the session STAYS ALIVE and the next `send` works. Only a CLI
+ * that exited ends the session (`alive` false), which a host checks after any rejection.
+ *
  * Process and lifecycle POLICY (when to keep one, idle timeouts) is the host's; this only runs the process.
  */
 

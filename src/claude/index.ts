@@ -7,6 +7,7 @@ export {
   claudeQueryOptions,
   claudeSubprocessEnv,
   ClaudeTurn,
+  errorResultError,
   listClaudeModels,
   LOST_SESSION_TEXT,
   probeClaudeAccount,

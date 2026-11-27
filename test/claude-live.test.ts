@@ -7,6 +7,8 @@
  *   - a tool_result: reply "tool said: <its text>";
  *   - text containing "CALL": a tool_use of mcp__srv__echo;
  *   - text containing "SLOW": open the stream and never finish it (until the client goes away);
+ *   - text containing "FAIL": a 400 with an Anthropic error body (credit too low), which Claude Code reports
+ *     as a "success" result with is_error;
  *   - anything else: reply "reply to: <text>".
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
@@ -14,7 +16,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { LostSessionError, type TurnResultInfo } from "../src/adapter.ts";
+import { LostSessionError, usageOfFailedTurn, type TurnResultInfo } from "../src/adapter.ts";
 import { ClaudeBackend } from "../src/claude/backend.ts";
 import { ClaudeSession, toolsFingerprint } from "../src/claude/live.ts";
 import { runClaudeAgent } from "../src/claude/sdk.ts";
@@ -94,6 +96,9 @@ const anthropic = Bun.serve({
     const headers = { "content-type": "text/event-stream" };
     if (toolResult !== null) return new Response(textReply(id, `tool said: ${toolResult}`), { headers });
     if (text.includes("CALL")) return new Response(toolReply(id), { headers });
+    if (text.includes("FAIL")) {
+      return Response.json({ type: "error", error: { type: "invalid_request_error", message: "Your credit balance is too low to access the Anthropic API." } }, { status: 400 });
+    }
     if (text.includes("SLOW")) {
       const stream = new ReadableStream({
         start(controller) {
@@ -174,6 +179,18 @@ describe("onResult", () => {
     expect(info!.usage.outputTokens).toBeGreaterThan(0);
     // The run resolves only once the process has exited; the result came well before.
     expect(resolvedAt - at).toBeGreaterThan(100);
+  }, 60_000);
+
+  test("an API error (an is_error result) is not a result: runClaudeAgent rejects with the turn's usage, onResult never fires", async () => {
+    const results: string[] = [];
+    const err = await runClaudeAgent({ configDir, prompt: "FAIL please", model: MODEL, onResult: (i) => results.push(i.text) }).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(results).toEqual([]);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain("Credit balance is too low");
+    expect(usageOfFailedTurn(err)).toMatchObject({ model: MODEL, costUsd: 0 });
   }, 60_000);
 
   test("ClaudeBackend wires it through", async () => {
@@ -285,6 +302,31 @@ describe("ClaudeSession", () => {
       expect(results).toBe(1);
     } finally {
       slowHit = null;
+      await s.close();
+    }
+  }, 60_000);
+
+  test("an API error (an is_error result) rejects that turn with its usage, no onResult; the session goes on", async () => {
+    const s = new ClaudeSession({ configDir, model: MODEL });
+    try {
+      await s.send("warm up");
+      const pid = s.pid;
+      const results: string[] = [];
+      const err = await s.send("FAIL please", { onResult: (i) => results.push(i.text) }).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(results).toEqual([]);
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toBe("Claude Code returned an error result: Credit balance is too low");
+      expect(usageOfFailedTurn(err)).toMatchObject({ model: MODEL });
+      expect(s.alive).toBe(true);
+      expect(s.busy).toBe(false);
+      const r = await s.send("after the error", { onResult: (i) => results.push(i.text) });
+      expect(r.text).toBe("reply to: after the error");
+      expect(results).toEqual(["reply to: after the error"]);
+      expect(s.pid).toBe(pid);
+    } finally {
       await s.close();
     }
   }, 60_000);

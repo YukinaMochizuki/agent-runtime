@@ -57,7 +57,8 @@ export interface AdapterRunOptions {
    * The turn's conclusion, fired once as soon as the driver has it and BEFORE the run's promise resolves.
    * On Claude that is the SDK's `result` message, which arrives some hundreds of ms before the Claude Code
    * process has exited and the run can resolve: a host can deliver the reply from here. Not called for a
-   * turn that failed (that run rejects instead).
+   * turn that failed (that run rejects instead), including an API error that Claude Code reports as a
+   * "success" result with `is_error`.
    *
    * onResult is NOT the run's verdict: the run may still REJECT after it has fired. On Claude the process
    * goes on after the `result` (it writes its session file and exits), and if that fails (the CLI exits
