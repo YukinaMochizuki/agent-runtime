@@ -306,7 +306,15 @@ export class ClaudeTurn {
      * `handle` records an is_error result's error in `error` instead of throwing it, because the SDK will
      * throw its own for it (a one-shot query does; a streaming input that stays open does not).
      */
-    private readonly opts: { sdkThrowsOnErrorResult?: boolean } = {},
+    private readonly opts: {
+      sdkThrowsOnErrorResult?: boolean;
+      /**
+       * What the process had already spent before this turn. A result's `total_cost_usd` is the PROCESS's
+       * total so far: one turn's on a one-shot query (base 0), every turn's so far on a resident session,
+       * which passes the total of its previous result here so the turn reports only its own cost.
+       */
+      costBase?: number;
+    } = {},
   ) {
     this.usage = { model, costUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 };
     this.translator = new ClaudeStreamTranslator({ onToken: cb.onToken, onTool: cb.onTool, onToolDraft: cb.onToolDraft, onCompaction: cb.onCompaction });
@@ -353,7 +361,7 @@ export class ClaudeTurn {
       const ctx = this.ctxUsage;
       this.usage = {
         model: this.model,
-        costUsd: m.total_cost_usd ?? 0,
+        costUsd: Math.max(0, (m.total_cost_usd ?? 0) - (this.opts.costBase ?? 0)),
         inputTokens: ctx?.input ?? u.input_tokens ?? 0,
         outputTokens: ctx?.output ?? u.output_tokens ?? 0,
         cacheReadTokens: ctx?.cacheRead ?? u.cache_read_input_tokens ?? 0,

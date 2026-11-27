@@ -212,16 +212,22 @@ describe("ClaudeSession", () => {
       const before = requests.length;
       const results: string[] = [];
       const pids: Array<number | null> = [];
+      const costs: number[] = [];
       let onResults = 0;
       for (const p of ["one", "two", "three"]) {
         const r = await s.send(p, { onResult: () => onResults++ });
         results.push(r.text);
+        costs.push(r.usage.costUsd);
         pids.push(s.pid);
         expect(r.sessionId).toBe(s.sessionId!);
         expect(s.alive).toBe(true);
       }
       expect(results).toEqual(["reply to: one", "reply to: two", "reply to: three"]);
       expect(onResults).toBe(3);
+      // Each turn's OWN cost (identical turns), not the process's running total that its result carries.
+      expect(costs[0]).toBeGreaterThan(0);
+      expect(costs[1]).toBeCloseTo(costs[0]!, 10);
+      expect(costs[2]).toBeCloseTo(costs[0]!, 10);
       // ONE process: the pid of the CLI the session spawned never changed, and it is still running. (Claude
       // Code re-emits `system/init`, same session id, at the start of EVERY turn of a streaming input, so
       // the init count is the turn count, not the process count.)
@@ -319,7 +325,8 @@ describe("ClaudeSession", () => {
       expect(results).toEqual([]);
       expect(err).toBeInstanceOf(Error);
       expect((err as Error).message).toBe("Claude Code returned an error result: Credit balance is too low");
-      expect(usageOfFailedTurn(err)).toMatchObject({ model: MODEL });
+      // The failed turn cost nothing (the API refused it), though the process had already spent on the warm-up.
+      expect(usageOfFailedTurn(err)).toMatchObject({ model: MODEL, costUsd: 0 });
       expect(s.alive).toBe(true);
       expect(s.busy).toBe(false);
       const r = await s.send("after the error", { onResult: (i) => results.push(i.text) });

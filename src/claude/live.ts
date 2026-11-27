@@ -162,6 +162,8 @@ export class ClaudeSession {
   private pendingModel: { model: string | undefined } | null = null;
   private pendingEffort: { level: EffortLevel | null } | null = null;
   private ended = false;
+  /** The process's `total_cost_usd` as of its last result: what the turns so far cost, together. */
+  private costSoFar = 0;
   private closing = false;
   private hasExited = false;
   private failure: unknown = null;
@@ -367,6 +369,8 @@ export class ClaudeSession {
       },
       this.model ?? "",
       this.opts.resumeSessionId,
+      // A result's total_cost_usd is the PROCESS's, across every turn so far: the turn's own is the rise.
+      { costBase: this.costSoFar },
     );
     const message = {
       type: "user",
@@ -384,17 +388,22 @@ export class ClaudeSession {
         this.opts.onMessage?.(message);
         const sid = (message as { session_id?: string }).session_id;
         if (sid) this.sessionId = sid;
+        const total = message.type === "result" ? (message as { total_cost_usd?: unknown }).total_cost_usd : undefined;
         const running = this.running;
-        // Between turns (a late message of an interrupted turn): nobody to tell.
-        if (!running?.turn) continue;
-        const turn = running.turn;
         try {
-          turn.handle(message);
-        } catch (e) {
-          running.settle(running.aborted ? turn.failure(abortError()) : e);
-          continue;
+          // Between turns (a late message of an interrupted turn): nobody to tell.
+          if (!running?.turn) continue;
+          const turn = running.turn;
+          try {
+            turn.handle(message);
+          } catch (e) {
+            running.settle(running.aborted ? turn.failure(abortError()) : e);
+            continue;
+          }
+          if (turn.done) running.settle(running.aborted ? turn.failure(abortError()) : null, turn.result());
+        } finally {
+          if (typeof total === "number") this.costSoFar = total;
         }
-        if (turn.done) running.settle(running.aborted ? turn.failure(abortError()) : null, turn.result());
       }
     } catch (e) {
       error = e;
