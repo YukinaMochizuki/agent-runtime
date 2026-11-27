@@ -90,6 +90,14 @@ describe("OpenAICompatBackend", () => {
     expect(kept.some((m) => m.role === "system")).toBe(false); // the system prompt is re-sent, never stored
   });
 
+  test("onResult fires once with the run's result, before the run resolves", async () => {
+    const seen: unknown[] = [];
+    let resolved = false;
+    const r = await backend(scripted(says("Hello."))).run({ prompt: "hi", tools: [] }, { onResult: (i) => seen.push({ ...i, early: !resolved }) });
+    resolved = true;
+    expect(seen).toEqual([{ ...r, early: true }]);
+  });
+
   test("a tool call runs through the boundary, and what the boundary appends reaches the model's next call", async () => {
     const model = scripted(calls(wireToolName("ws", "echo"), { text: "x" }), says("done"));
     const log: string[] = [];

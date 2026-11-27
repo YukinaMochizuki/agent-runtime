@@ -442,7 +442,11 @@ export class OpenAICompatBackend implements BackendAdapter {
       }
       if (stopped !== null) throw stopped;
     }
-    return { text: text.trim(), backendSessionId: id, usage };
+    // Nothing follows the last model call here (no process to wait for), so the result is known exactly when
+    // the run returns: `onResult` fires right before it, for a host that delivers from there.
+    const out: AdapterRunResult = { text: text.trim(), backendSessionId: id, usage };
+    opts.onResult?.(out);
+    return out;
   }
 
   /**
