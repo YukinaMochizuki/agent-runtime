@@ -193,6 +193,47 @@ describe("onResult", () => {
     expect(usageOfFailedTurn(err)).toMatchObject({ model: MODEL, costUsd: 0 });
   }, 60_000);
 
+  test("a resumed turn's costUsd is that turn's own, not the conversation's restored running total", async () => {
+    // Whether this CLI states each result's own usage (`model_usage_since_last_result`, what a turn's cost
+    // is read from: sdk.ts turnCostUsd). The devDependency's (SDK 0.3.322) does; that of 0.3.280, still in
+    // the peer range, does not, and then the documented fallback applies.
+    let statesTurnCost = false;
+    const s0 = new ClaudeSession({ configDir, model: MODEL, onMessage: (m) => m.type === "result" && (statesTurnCost = "model_usage_since_last_result" in m) });
+    const first = await s0.send("cost one");
+    await s0.close();
+    const costs = [first.usage.costUsd];
+    for (const p of ["cost two", "cost three", "cost four"]) {
+      const r = await runClaudeAgent({ configDir, prompt: p, model: MODEL, resumeSessionId: first.sessionId });
+      expect(r.sessionId).toBe(first.sessionId);
+      costs.push(r.usage.costUsd);
+    }
+    expect(costs[0]).toBeGreaterThan(0);
+
+    // A resident CLI that resumes the same conversation: its first turn, and the next.
+    const s = new ClaudeSession({ configDir, model: MODEL, resumeSessionId: first.sessionId });
+    try {
+      costs.push((await s.send("cost five")).usage.costUsd);
+      costs.push((await s.send("cost six")).usage.costUsd);
+    } finally {
+      await s.close();
+    }
+
+    expect(costs.length).toBe(6);
+    if (statesTurnCost) {
+      // Six identical turns over five processes, four of them resumes: six equal costs.
+      for (const c of costs) expect(c).toBeCloseTo(costs[0]!, 10);
+    } else {
+      // The fallback (an older CLI): exact between turns of one process, but each resumed process's first
+      // turn includes the conversation's restored total. Turns 2-4 are one-shot resumes (k+1 turns so
+      // far), turn 5 the resident CLI's first (5 turns so far), turn 6 its second (its own cost only).
+      expect(costs[1]).toBeCloseTo(2 * costs[0]!, 10);
+      expect(costs[2]).toBeCloseTo(3 * costs[0]!, 10);
+      expect(costs[3]).toBeCloseTo(4 * costs[0]!, 10);
+      expect(costs[4]).toBeCloseTo(5 * costs[0]!, 10);
+      expect(costs[5]).toBeCloseTo(costs[0]!, 10);
+    }
+  }, 60_000);
+
   test("ClaudeBackend wires it through", async () => {
     let seen: TurnResultInfo | null = null;
     let resolved = false;

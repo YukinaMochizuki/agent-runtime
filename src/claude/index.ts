@@ -14,6 +14,7 @@ export {
   resultError,
   resultErrorMessage,
   runClaudeAgent,
+  turnCostUsd,
   type AccountProbe,
   type ClaudeTurnCallbacks,
   type RateLimitReading,

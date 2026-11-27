@@ -369,7 +369,8 @@ export class ClaudeSession {
       },
       this.model ?? "",
       this.opts.resumeSessionId,
-      // A result's total_cost_usd is the PROCESS's, across every turn so far: the turn's own is the rise.
+      // The turn's own cost comes from its result (sdk.ts turnCostUsd); the process's previous total is
+      // the fallback baseline for a CLI whose results do not state it.
       { costBase: this.costSoFar },
     );
     const message = {
