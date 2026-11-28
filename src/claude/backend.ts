@@ -1,5 +1,6 @@
 import type { AdapterContinueInput, AdapterRunInput, AdapterRunOptions, AdapterRunResult, BackendAdapter } from "../adapter.ts";
 import type { ToolBoundary } from "../boundary.ts";
+import type { ClaudeSession } from "./live.ts";
 import { adaptTools } from "./mcp.ts";
 import { runClaudeAgent, type RateLimitReading } from "./sdk.ts";
 
@@ -25,6 +26,18 @@ export interface ClaudeBackendOptions {
    * changed one costs the cache once. Default off: a resume keeps the prompt the conversation began with.
    */
   liveSystemPrompt?: boolean;
+  /**
+   * A resident Claude Code CLI (live.ts) to run the turns on, instead of a new process per turn. A backend
+   * with a session serves THAT conversation: `run` only while the session has not started one (opened
+   * without `resumeSessionId`, no turn yet), `continueRun` only for the session's own conversation id. Each
+   * turn applies the input's model and effort to the session (`setModel`/`setEffort`) and swaps its tool
+   * handlers (`setTools`), which throws when the tool LIST differs from the session's. The system prompt
+   * cannot change on a running CLI: a turn whose prompt would be sent and differs from the session's throws
+   * (a fresh `run`, or any turn under `liveSystemPrompt`). The session's own boundary/login settings are the
+   * session's; this backend's `boundary` and `recordAs`, when set, apply per turn. Lifecycle (opening,
+   * closing, replacing a session) stays the host's. Without a session nothing changes.
+   */
+  session?: ClaudeSession;
 }
 
 /**
@@ -48,6 +61,7 @@ export class ClaudeBackend implements BackendAdapter {
   }
 
   private async turn(input: AdapterRunInput, opts: AdapterRunOptions, resumeSessionId: string | undefined): Promise<AdapterRunResult> {
+    if (this.opts.session) return this.sessionTurn(this.opts.session, input, opts, resumeSessionId);
     const tools = adaptTools(input.tools, { boundary: this.opts.boundary, recordAs: this.opts.recordAs });
     const builtin = this.opts.builtinTools ?? [];
     const r = await runClaudeAgent({
@@ -76,8 +90,43 @@ export class ClaudeBackend implements BackendAdapter {
       onToolDraft: opts.onToolDraft,
       onSessionId: opts.onSessionId,
       ...(opts.onCompaction ? { onCompaction: opts.onCompaction } : {}),
+      ...(opts.onResult ? { onResult: opts.onResult } : {}),
       onRateLimit: this.opts.onRateLimit,
       signal: opts.signal,
+    });
+    return { text: r.text, backendSessionId: r.sessionId, usage: r.usage };
+  }
+
+  /** A turn on the resident CLI (`ClaudeBackendOptions.session`). */
+  private async sessionTurn(session: ClaudeSession, input: AdapterRunInput, opts: AdapterRunOptions, resumeSessionId: string | undefined): Promise<AdapterRunResult> {
+    const conversation = session.sessionId ?? session.resumeSessionId ?? null;
+    if ((resumeSessionId ?? null) !== conversation) {
+      throw new Error(
+        resumeSessionId
+          ? `Claude session serves conversation ${conversation ?? "(a new one)"}, not ${resumeSessionId}`
+          : `Claude session already serves conversation ${conversation}; run starts a new one`,
+      );
+    }
+    const sendsPrompt = this.opts.liveSystemPrompt || !resumeSessionId;
+    if (sendsPrompt && input.systemPrompt !== undefined && input.systemPrompt !== session.systemPrompt) {
+      throw new Error("Claude session: the system prompt differs from the one the session was opened with (it cannot change on a running CLI)");
+    }
+    session.setTools(input.tools);
+    const model = input.model ?? this.opts.defaultModel;
+    if (model !== session.currentModel) session.setModel(model);
+    const effort = input.effort ?? null;
+    if (effort !== session.currentEffort) session.setEffort(effort);
+    const r = await session.send(input.prompt, {
+      onToken: opts.onToken,
+      onTool: opts.onTool,
+      onToolDraft: opts.onToolDraft,
+      onSessionId: opts.onSessionId,
+      ...(opts.onCompaction ? { onCompaction: opts.onCompaction } : {}),
+      ...(opts.onResult ? { onResult: opts.onResult } : {}),
+      ...(this.opts.onRateLimit ? { onRateLimit: this.opts.onRateLimit } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
+      ...(this.opts.boundary ? { boundary: this.opts.boundary } : {}),
+      ...(this.opts.recordAs ? { recordAs: this.opts.recordAs } : {}),
     });
     return { text: r.text, backendSessionId: r.sessionId, usage: r.usage };
   }

@@ -6,6 +6,7 @@ export type {
   BackendAdapter,
   CompactionEvent,
   ModelChoice,
+  TurnResultInfo,
   TurnUsage,
 } from "./adapter.ts";
 export { LostSessionError, usageOfFailedTurn, withTurnUsage } from "./adapter.ts";

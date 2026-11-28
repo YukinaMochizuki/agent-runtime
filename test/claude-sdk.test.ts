@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { LostSessionError, usageOfFailedTurn, withTurnUsage } from "../src/adapter.ts";
-import { claudePrompt, claudeQueryOptions, claudeSubprocessEnv, resultError, resultErrorMessage } from "../src/claude/sdk.ts";
+import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import { claudePrompt, claudeQueryOptions, claudeSubprocessEnv, ClaudeTurn, errorResultError, resultError, turnCostUsd, resultErrorMessage } from "../src/claude/sdk.ts";
 
 /** The query options ARE the behaviour: each flag here is a lesson a host would otherwise relearn. */
 describe("claudeQueryOptions", () => {
@@ -125,3 +126,81 @@ test("a failed turn's usage rides on its error, and an error without one reads a
   expect(usageOfFailedTurn(null)).toBeNull();
 });
 
+
+describe("ClaudeTurn on an is_error result (an API error Claude Code reports as subtype \"success\")", () => {
+  const assistant = { type: "assistant", session_id: "s1", message: { id: "m1", content: [], usage: { input_tokens: 7, output_tokens: 3 } } } as unknown as SDKMessage;
+  const errorResult = { type: "result", subtype: "success", is_error: true, result: "API Error: 500 overloaded", session_id: "s1", total_cost_usd: 0.25, usage: {} } as unknown as SDKMessage;
+  const okResult = { type: "result", subtype: "success", is_error: false, result: " the reply ", session_id: "s1", total_cost_usd: 0.5, usage: {} } as unknown as SDKMessage;
+
+  test("is a failure: no onResult, and the error says why and carries the turn's usage", () => {
+    const results: string[] = [];
+    const turn = new ClaudeTurn({ onResult: (i) => results.push(i.text) }, "m", undefined);
+    turn.handle(assistant);
+    let err: unknown = null;
+    try {
+      turn.handle(errorResult);
+    } catch (e) {
+      err = e;
+    }
+    expect(results).toEqual([]);
+    expect((err as Error).message).toBe("Claude Code returned an error result: API Error: 500 overloaded");
+    expect(usageOfFailedTurn(err)).toEqual({ model: "m", costUsd: 0.25, inputTokens: 7, outputTokens: 3, cacheReadTokens: 0, cacheCreationTokens: 0 });
+  });
+
+  test("when the SDK throws its own for it (a one-shot query), the turn records the error instead of throwing, and still fires no onResult", () => {
+    const results: string[] = [];
+    const turn = new ClaudeTurn({ onResult: (i) => results.push(i.text) }, "m", undefined, { sdkThrowsOnErrorResult: true });
+    turn.handle(errorResult);
+    expect(results).toEqual([]);
+    expect(turn.error?.message).toBe("Claude Code returned an error result: API Error: 500 overloaded");
+    expect(usageOfFailedTurn(turn.error)?.costUsd).toBe(0.25);
+    // The SDK's own error then gets the usage too.
+    expect(usageOfFailedTurn(turn.failure(new Error("Claude Code returned an error result: API Error: 500 overloaded")))?.costUsd).toBe(0.25);
+  });
+
+  test("a success that is not is_error is the reply, as before", () => {
+    const results: string[] = [];
+    const turn = new ClaudeTurn({ onResult: (i) => results.push(i.text) }, "m", undefined);
+    turn.handle(okResult);
+    expect(results).toEqual(["the reply"]);
+    expect(turn.result().text).toBe("the reply");
+  });
+
+  test("errorResultError adds the CLI's errors, and says is_error when there is no text", () => {
+    expect(errorResultError({ subtype: "success", result: "boom", errors: ["detail"] }).message).toBe("Claude Code returned an error result: boom; detail");
+    expect(errorResultError({ subtype: "success", result: "" }).message).toBe('Claude Code returned an error result: "success" with is_error');
+  });
+});
+
+describe("turnCostUsd: one turn's cost, not the conversation's running total", () => {
+  test("from model_usage_since_last_result, summed over models, whatever total_cost_usd says (a resume restores it)", () => {
+    const result = {
+      total_cost_usd: 0.000675,
+      model_usage_since_last_result: { "claude-opus-5-5": { costUSD: 0.0002 }, "claude-haiku-4-5": { costUSD: 0.000025 } },
+    };
+    expect(turnCostUsd(result, 0)).toBeCloseTo(0.000225, 12);
+    expect(turnCostUsd(result, 0.0004)).toBeCloseTo(0.000225, 12); // the baseline is only a fallback
+  });
+
+  test("{} means nothing was counted: 0, not the running total", () => {
+    expect(turnCostUsd({ total_cost_usd: 0.5, model_usage_since_last_result: {} }, 0)).toBe(0);
+  });
+
+  test("absent (an older CLI, a hand-built error result): the rise of total_cost_usd over the process's previous total", () => {
+    expect(turnCostUsd({ total_cost_usd: 0.0009 }, 0.0006)).toBeCloseTo(0.0003, 12);
+    expect(turnCostUsd({ total_cost_usd: 0.0003 })).toBeCloseTo(0.0003, 12);
+    expect(turnCostUsd({}, 0)).toBe(0);
+    expect(turnCostUsd({ total_cost_usd: 0.1 }, 0.2)).toBe(0);
+  });
+
+  test("the fallback's known limit: a resumed process's first turn includes the restored total (no baseline is stated)", () => {
+    // Third resume of 225 µ$ turns on an older CLI: total_cost_usd is the conversation's 675 µ$, base 0.
+    expect(turnCostUsd({ total_cost_usd: 0.000675 }, 0)).toBeCloseTo(0.000675, 12);
+  });
+
+  test("ClaudeTurn reports it as the turn's costUsd", () => {
+    const turn = new ClaudeTurn({}, "m", "s1", { costBase: 0 });
+    turn.handle({ type: "result", subtype: "success", is_error: false, result: "ok", session_id: "s1", total_cost_usd: 0.000675, usage: {}, model_usage_since_last_result: { m: { costUSD: 0.000225 } } } as unknown as SDKMessage);
+    expect(turn.result().usage.costUsd).toBeCloseTo(0.000225, 12);
+  });
+});

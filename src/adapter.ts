@@ -53,6 +53,30 @@ export interface AdapterRunOptions {
    * host can mark the point in a transcript. Fired once per compaction, at the point in the turn it happened.
    */
   onCompaction?: (event: CompactionEvent) => void;
+  /**
+   * The turn's conclusion, fired once as soon as the driver has it and BEFORE the run's promise resolves.
+   * On Claude that is the SDK's `result` message, which arrives some hundreds of ms before the Claude Code
+   * process has exited and the run can resolve: a host can deliver the reply from here. Not called for a
+   * turn that failed (that run rejects instead), including an API error that Claude Code reports as a
+   * "success" result with `is_error`.
+   *
+   * onResult is NOT the run's verdict: the run may still REJECT after it has fired. On Claude the process
+   * goes on after the `result` (it writes its session file and exits), and if that fails (the CLI exits
+   * non-zero, it is killed, the SDK throws), the run rejects although onResult already delivered a
+   * successful reply. A host that acts on onResult (sends the reply on) must decide what a later
+   * rejection of the same run means to it, e.g. keep what was delivered and record the failure, rather
+   * than assume a rejection means no reply went out.
+   */
+  onResult?: (info: TurnResultInfo) => void;
+}
+
+/** What `onResult` is told: the same as the run's result. */
+export interface TurnResultInfo {
+  /** The agent's final text for the turn (trimmed, as the run returns it). */
+  text: string;
+  /** The conversation id. */
+  backendSessionId: string;
+  usage: TurnUsage;
 }
 
 /** A compaction, as a driver reports it to the host (`AdapterRunOptions.onCompaction`). */

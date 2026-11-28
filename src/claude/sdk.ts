@@ -1,6 +1,6 @@
-import { query, type Options, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { query, type Options, type SDKMessage, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { EFFORT_LEVELS, type EffortLevel } from "../effort.ts";
-import { LostSessionError, usageOfFailedTurn, withTurnUsage, type CompactionEvent, type ModelChoice, type TurnUsage } from "../adapter.ts";
+import { LostSessionError, usageOfFailedTurn, withTurnUsage, type CompactionEvent, type ModelChoice, type TurnResultInfo, type TurnUsage } from "../adapter.ts";
 import type { Prompt, PromptPart } from "../tool.ts";
 import { ClaudeStreamTranslator } from "./stream.ts";
 
@@ -156,6 +156,11 @@ export interface RunClaudeAgentInput {
   onRateLimit?: (reading: RateLimitReading) => void;
   /** Claude Code compacted the conversation (a `compact_boundary` message; stream.ts `compactionOf`). */
   onCompaction?: (event: CompactionEvent) => void;
+  /**
+   * The turn's `result` arrived, successfully: fired before the run resolves, and before the Claude Code
+   * process has exited (the run resolves only once it has, about half a second later).
+   */
+  onResult?: (info: TurnResultInfo) => void;
   /** Abort the run mid-flight (user stop). */
   signal?: AbortSignal;
 }
@@ -248,6 +253,185 @@ export function resultError(result: { subtype: string; errors?: unknown }, resum
   return lost ? new LostSessionError(resumeSessionId!, message) : new Error(message);
 }
 
+/**
+ * The error of an `is_error` result: Claude Code's report of an API error (credit too low, a 500, an
+ * overloaded API, ...), which comes as subtype "success" with the error's text as its `result`. Worded as
+ * the SDK words the error it throws for one on a one-shot query, so both paths read the same; the CLI's
+ * `errors`, when it gave some, are added.
+ */
+export function errorResultError(result: { subtype: string; result?: unknown; errors?: unknown }): Error {
+  const text = typeof result.result === "string" && result.result.trim() ? result.result.trim() : null;
+  const errors = Array.isArray(result.errors) ? result.errors.filter((e): e is string => typeof e === "string" && e.length > 0 && e !== text) : [];
+  const why = [text, ...errors].filter(Boolean).join("; ") || `"${result.subtype}" with is_error`;
+  return new Error(`Claude Code returned an error result: ${why}`);
+}
+
+/**
+ * What ONE turn cost, from its `result`.
+ *
+ * `total_cost_usd` is NOT that. It is the conversation's running total as the process counts it, and a
+ * process that RESUMES a conversation starts from the total restored from the session file (its
+ * `cost-state`), so even a one-shot turn on a resume reports every earlier turn's cost too (measured: 225,
+ * 450, 675 µ$ over three resumes of 225 µ$ turns); on a resident CLI it also grows turn by turn.
+ *
+ * The turn's own cost is `model_usage_since_last_result`: per model, what the process counted since its
+ * previous result (since it started, for its first), with nothing carried over from a resume. Claude Code
+ * states each call on at most one result, so summing it over a conversation's results is its true cost.
+ * It is an `@internal` field, absent from the SDK's types, and read defensively: the CLI bundled with
+ * SDK 0.3.322 states it (and newer ones; this package develops and tests against 0.3.322), that of 0.3.280
+ * does not, nor does an error result the CLI builds by hand (a start-up failure).
+ *
+ * FALLBACK, for a host on an OLDER SDK (the peer range still admits >=0.3.280): without the field, the
+ * cost is the rise of `total_cost_usd` over `base` (the process's previous result's total, 0 for its
+ * first). That is exact on a fresh conversation and between turns of one process, but the FIRST turn of
+ * a process that RESUMED a conversation OVER-REPORTS: it includes every earlier turn's cost, because no
+ * message states the restored baseline. A host metering spend on resumes should run SDK >=0.3.322.
+ */
+export function turnCostUsd(result: unknown, base = 0): number {
+  const r = result as { total_cost_usd?: unknown; model_usage_since_last_result?: unknown };
+  const since = r.model_usage_since_last_result;
+  if (since && typeof since === "object" && !Array.isArray(since)) {
+    let sum = 0;
+    for (const u of Object.values(since as Record<string, unknown>)) {
+      const c = (u as { costUSD?: unknown } | null)?.costUSD;
+      if (typeof c === "number" && Number.isFinite(c)) sum += c;
+    }
+    return sum;
+  }
+  const total = typeof r.total_cost_usd === "number" ? r.total_cost_usd : 0;
+  return Math.max(0, total - base);
+}
+
+/** The per-turn callbacks a turn's messages are reported through (a subset of `RunClaudeAgentInput`). */
+export type ClaudeTurnCallbacks = Pick<RunClaudeAgentInput, "onToken" | "onTool" | "onToolDraft" | "onSessionId" | "onRateLimit" | "onCompaction" | "onResult">;
+
+/**
+ * ONE turn's reading of the SDK's message stream: callbacks out, and the turn's conclusion when its `result`
+ * arrives. Shared by `runClaudeAgent` (one process per turn) and `ClaudeSession` (one process, many turns),
+ * so both report a turn the same way.
+ */
+export class ClaudeTurn {
+  text = "";
+  sessionId = "";
+  usage: TurnUsage;
+  /**
+   * Whether a `result` has priced the turn. Claude Code reports an API error (credit too low, a 500) as a
+   * result with subtype "success" and is_error set, and the SDK then throws its own error for it, with
+   * nothing on it: once a result has arrived, whatever ends the run carries what the turn cost.
+   */
+  priced = false;
+  /** The error of an is_error result (see `errorResultError`), once one arrived. */
+  error: Error | null = null;
+  /** Whether this turn's `result` arrived (success or not). */
+  done = false;
+  /**
+   * The LAST assistant message's usage = the size of the final prompt = current context occupancy. Used for
+   * the token counts instead of the `result` message's usage, which aggregates the whole turn across every
+   * tool round-trip (that sums cache-reads, so a heavy multi-tool turn reads as a huge, misleading "context
+   * %"). Cost still comes from the result (its total_cost_usd is the turn total).
+   */
+  private ctxUsage: { input: number; cacheRead: number; cacheCreation: number; output: number } | null = null;
+  /** Prose and tool calls, from the stream or (on Claude Code's non-streaming fallback) from the complete assistant message — see stream.ts. */
+  private readonly translator: ClaudeStreamTranslator;
+
+  constructor(
+    private readonly cb: ClaudeTurnCallbacks,
+    private readonly model: string,
+    private readonly resumeSessionId?: string,
+    /**
+     * `handle` records an is_error result's error in `error` instead of throwing it, because the SDK will
+     * throw its own for it (a one-shot query does; a streaming input that stays open does not).
+     */
+    private readonly opts: {
+      sdkThrowsOnErrorResult?: boolean;
+      /**
+       * The `total_cost_usd` of the process's previous result (0 for its first): the fallback baseline of
+       * `turnCostUsd`, used only when a result does not say its own cost. A resident session passes it.
+       */
+      costBase?: number;
+    } = {},
+  ) {
+    this.usage = { model, costUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 };
+    this.translator = new ClaudeStreamTranslator({ onToken: cb.onToken, onTool: cb.onTool, onToolDraft: cb.onToolDraft, onCompaction: cb.onCompaction });
+  }
+
+  /** Read one message. Throws the turn's error on a non-success `result` (with its usage attached). */
+  handle(message: SDKMessage): void {
+    // Every message carries session_id: surface it from the FIRST one, not at `result`. A run killed
+    // mid-flight (a restart) must still be resumable.
+    const mid = (message as { session_id?: string }).session_id;
+    if (mid && !this.sessionId) {
+      this.sessionId = mid;
+      this.cb.onSessionId?.(this.sessionId);
+    }
+    this.translator.handle(message as { type: string; event?: unknown; message?: unknown; subtype?: unknown; compact_metadata?: unknown });
+    if (message.type === "rate_limit_event") {
+      const info = (message as { rate_limit_info?: { rateLimitType?: string; utilization?: number; resetsAt?: number } }).rate_limit_info;
+      const window = info?.rateLimitType === "five_hour" || info?.rateLimitType === "seven_day" ? info.rateLimitType : null;
+      if (window && typeof info?.utilization === "number") {
+        this.cb.onRateLimit?.({ window, percent: info.utilization * 100, resetsAt: typeof info.resetsAt === "number" ? info.resetsAt * 1000 : null });
+      }
+    } else if (message.type === "assistant") {
+      // Each assistant message carries the usage of the API request that produced it; keep the latest so
+      // `result` can report context occupancy (final prompt size), not the turn sum.
+      const mu = (message.message as {
+        usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
+      }).usage;
+      if (mu) {
+        this.ctxUsage = {
+          input: mu.input_tokens ?? 0,
+          output: mu.output_tokens ?? 0,
+          cacheRead: mu.cache_read_input_tokens ?? 0,
+          cacheCreation: mu.cache_creation_input_tokens ?? 0,
+        };
+      }
+    } else if (message.type === "result") {
+      this.sessionId = message.session_id;
+      // cost/usage live on the final result message; guard each field (beta surface).
+      const m = message as {
+        total_cost_usd?: number;
+        usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
+      };
+      const u = m.usage ?? {};
+      const ctx = this.ctxUsage;
+      this.usage = {
+        model: this.model,
+        costUsd: turnCostUsd(message, this.opts.costBase ?? 0),
+        inputTokens: ctx?.input ?? u.input_tokens ?? 0,
+        outputTokens: ctx?.output ?? u.output_tokens ?? 0,
+        cacheReadTokens: ctx?.cacheRead ?? u.cache_read_input_tokens ?? 0,
+        cacheCreationTokens: ctx?.cacheCreation ?? u.cache_creation_input_tokens ?? 0,
+      };
+      this.priced = true;
+      this.done = true;
+      const isError = (message as { is_error?: unknown }).is_error === true;
+      if (message.subtype === "success" && !isError) {
+        this.text = message.result;
+        this.cb.onResult?.({ text: this.text.trim(), backendSessionId: this.sessionId, usage: this.usage });
+      } else if (message.subtype === "success") {
+        // An API error (credit too low, a 500, ...): Claude Code reports it as a "success" result with
+        // is_error set and the error's text as its result. It is NOT the turn's reply: no onResult, and the
+        // turn fails with the usage it had (see `errorResultError`).
+        this.error = withTurnUsage(errorResultError(message), this.usage);
+        if (!this.opts.sdkThrowsOnErrorResult) throw this.error;
+      } else {
+        // The turn failed, but what it spent is known: the error carries it (adapter.ts usageOfFailedTurn).
+        throw withTurnUsage(resultError(message, this.resumeSessionId), this.usage);
+      }
+    }
+  }
+
+  /** An error that ended the turn, with the turn's usage on it when a result had priced it. */
+  failure(e: unknown): unknown {
+    if (this.priced && e instanceof Error && !usageOfFailedTurn(e)) return withTurnUsage(e, this.usage);
+    return e;
+  }
+
+  result(): RunClaudeAgentResult {
+    return { text: this.text.trim(), sessionId: this.sessionId, usage: this.usage };
+  }
+}
+
 export async function runClaudeAgent(input: RunClaudeAgentInput): Promise<RunClaudeAgentResult> {
   const options = claudeQueryOptions(input);
 
@@ -259,82 +443,15 @@ export async function runClaudeAgent(input: RunClaudeAgentInput): Promise<RunCla
     options.abortController = ac;
   }
 
-  let text = "";
-  let sessionId = "";
-  const model = input.model ?? "";
-  let usage: TurnUsage = { model, costUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 };
-  // The LAST assistant message's usage = the size of the final prompt = current context occupancy. Used
-  // for the token counts instead of the `result` message's usage, which aggregates the whole turn across
-  // every tool round-trip (that sums cache-reads, so a heavy multi-tool turn reads as a huge, misleading
-  // "context %"). Cost still comes from the result (its total_cost_usd is the turn total).
-  let ctxUsage: { input: number; cacheRead: number; cacheCreation: number; output: number } | null = null;
-  // Prose and tool calls, from the stream or (on Claude Code's non-streaming fallback) from the complete
-  // assistant message — see stream.ts.
-  const translator = new ClaudeStreamTranslator({ onToken: input.onToken, onTool: input.onTool, onToolDraft: input.onToolDraft, onCompaction: input.onCompaction });
-
-  // Whether a `result` has priced the turn. Claude Code reports an API error (credit too low, a 500) as a
-  // result with subtype "success" and is_error set, and the SDK then throws its own error for it, with
-  // nothing on it: once a result has arrived, whatever ends the run carries what the turn cost.
-  let priced = false;
+  // A one-shot query's SDK throws by itself on an is_error result, and that throw (its message, the usage
+  // `failure` attaches) is what a failed turn has always ended with here, so the turn lets it through.
+  const turn = new ClaudeTurn(input, input.model ?? "", input.resumeSessionId, { sdkThrowsOnErrorResult: true });
   try {
-    for await (const message of query({ prompt: claudePrompt(input.prompt), options })) {
-      // Every message carries session_id: surface it from the FIRST one, not at `result`. A run killed
-      // mid-flight (a restart) must still be resumable.
-      const mid = (message as { session_id?: string }).session_id;
-      if (mid && !sessionId) {
-        sessionId = mid;
-        input.onSessionId?.(sessionId);
-      }
-      translator.handle(message as { type: string; event?: unknown; message?: unknown; subtype?: unknown; compact_metadata?: unknown });
-      if (message.type === "rate_limit_event") {
-        const info = (message as { rate_limit_info?: { rateLimitType?: string; utilization?: number; resetsAt?: number } }).rate_limit_info;
-        const window = info?.rateLimitType === "five_hour" || info?.rateLimitType === "seven_day" ? info.rateLimitType : null;
-        if (window && typeof info?.utilization === "number") {
-          input.onRateLimit?.({ window, percent: info.utilization * 100, resetsAt: typeof info.resetsAt === "number" ? info.resetsAt * 1000 : null });
-        }
-      } else if (message.type === "assistant") {
-        // Each assistant message carries the usage of the API request that produced it; keep the latest so
-        // `result` can report context occupancy (final prompt size), not the turn sum.
-        const mu = (message.message as {
-          usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
-        }).usage;
-        if (mu) {
-          ctxUsage = {
-            input: mu.input_tokens ?? 0,
-            output: mu.output_tokens ?? 0,
-            cacheRead: mu.cache_read_input_tokens ?? 0,
-            cacheCreation: mu.cache_creation_input_tokens ?? 0,
-          };
-        }
-      } else if (message.type === "result") {
-        sessionId = message.session_id;
-        // cost/usage live on the final result message; guard each field (beta surface).
-        const m = message as {
-          total_cost_usd?: number;
-          usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
-        };
-        const u = m.usage ?? {};
-        usage = {
-          model,
-          costUsd: m.total_cost_usd ?? 0,
-          inputTokens: ctxUsage?.input ?? u.input_tokens ?? 0,
-          outputTokens: ctxUsage?.output ?? u.output_tokens ?? 0,
-          cacheReadTokens: ctxUsage?.cacheRead ?? u.cache_read_input_tokens ?? 0,
-          cacheCreationTokens: ctxUsage?.cacheCreation ?? u.cache_creation_input_tokens ?? 0,
-        };
-        priced = true;
-        if (message.subtype === "success") {
-          text = message.result;
-        } else {
-          // The turn failed, but what it spent is known: the error carries it (adapter.ts usageOfFailedTurn).
-          throw withTurnUsage(resultError(message, input.resumeSessionId), usage);
-        }
-      }
-    }
+    for await (const message of query({ prompt: claudePrompt(input.prompt), options })) turn.handle(message);
   } catch (e) {
-    if (priced && e instanceof Error && !usageOfFailedTurn(e)) throw withTurnUsage(e, usage);
-    throw e;
+    throw turn.failure(e);
   }
-
-  return { text: text.trim(), sessionId, usage };
+  // Should an SDK ever stop throwing on one, the is_error result still fails the turn.
+  if (turn.error) throw turn.error;
+  return turn.result();
 }
