@@ -9,6 +9,7 @@ import {
   PorchkitError,
   porchkitTools,
   READ_SHELL,
+  renderRead,
   sheetPlan,
   shellText,
   songText,
@@ -30,6 +31,11 @@ const SHELL = "https://app.example.com/shell";
 const EMPTY = "https://app.example.com/empty";
 const BUSY = "https://busy.example.com/v";
 const WALL = "https://wall.example.com/v";
+const VIDEO_PAGE = "https://video.example.com/page-with-only-a-video";
+const GALLERY = "https://photos.example.com/gallery";
+const READ_ON = "https://news.example.com/long";
+const CJK_PAGE = "https://news.example.jp/short";
+const SIGNED = "https://signed.example.com/s/";
 
 interface Call {
   method: string;
@@ -95,6 +101,10 @@ class FakePorchkit {
         ],
       };
     if (url === SHELL) return { kind: "page", canonical_url: SHELL, title: "", markdown: "Please wait...\nLoading..." };
+    if (url === VIDEO_PAGE) return { kind: "page", canonical_url: VIDEO_PAGE, title: "A clip", markdown: "", videos: [{ media_url: VIDEO }] };
+    if (url === GALLERY) return { kind: "page", canonical_url: GALLERY, title: null, markdown: "Gallery", images: [{ url: "https://photos.example.com/1.jpg" }], links: ["https://photos.example.com/next"] };
+    if (url === READ_ON) return { kind: "page", canonical_url: READ_ON, title: null, markdown: "The end.", offset: 9000, total_chars: 9008 };
+    if (url === CJK_PAGE) return { kind: "page", canonical_url: CJK_PAGE, title: null, markdown: "本日休業します。" };
     if (url === EMPTY) return { kind: "page", canonical_url: EMPTY, title: null, markdown: "  " };
     return { kind: "page", canonical_url: PAGE, title: "An example article", markdown: "The first part of the article.", truncated: true, next_offset: 30, total_chars: 90 };
   }
@@ -175,6 +185,15 @@ describe("read_link", () => {
     expect(used).toEqual([]);
   });
 
+  test("what the guard lets through renders as before: a titled video page with no text, a gallery, a read-on's end, a short CJK page", async () => {
+    for (const [url, offset] of [[VIDEO_PAGE, 0], [GALLERY, 0], [READ_ON, 9000], [CJK_PAGE, 0]] as const) {
+      const r = await call("read_link", { url, ...(offset ? { offset } : {}) });
+      expect(r.isError).toBeFalsy();
+      expect(textOf(r)).toBe(renderRead(fake.read(url)).text);
+    }
+    expect(textOf(await call("read_link", { url: VIDEO_PAGE }))).toContain(`Videos on the page: ${VIDEO}`);
+  });
+
   test("errors are sentences, in the host's wording", async () => {
     const busy = textOf(await call("read_link", { url: BUSY }, { wording: { connection: "the relay's connection" } }));
     expect(busy).toStartWith("Not now: links are read through the relay's connection, which keeps a request budget for each site, and that budget is used up for now. It should free up in about 3 minutes.");
@@ -236,18 +255,47 @@ describe("the video tools", () => {
 });
 
 describe("priority", () => {
-  test("interactive sends requests as they are; background adds wait, and speculative where porchkit takes it", async () => {
+  test("interactive sends requests as they are; background sends wait on every call, and speculative only on the probe", async () => {
     const bg: Partial<PorchkitToolsConfig> = { priority: "background", backgroundWaitSec: 90 };
-    await call("read_link", { url: PAGE }, bg);
-    await call("video_probe", { url: VIDEO }, bg);
-    await call("video_subs", { url: VIDEO }, bg);
-    await call("video_sheet", { url: VIDEO }, bg);
-    await call("video_song", { url: VIDEO }, bg);
-    expect(fake.of("/read")[0]!.body).toEqual({ url: PAGE, speculative: true, wait: 90 });
+    for (const name of ["read_link", "video_probe", "video_subs", "video_sheet", "video_song"]) await call(name, { url: name === "read_link" ? PAGE : VIDEO }, bg);
+    expect(fake.of("/read")[0]!.body).toEqual({ url: PAGE, wait: 90 });
     expect(fake.of("/media/probe")[0]!.body).toEqual({ url: VIDEO, speculative: true, wait: 90 });
     expect(fake.of("/media/subs")[0]!.body).toEqual({ url: VIDEO, wait: 90 });
     expect(fake.of("/media/sheet")[0]!.body).toEqual({ url: VIDEO, wait: 90 });
     expect(fake.of("/media/song")[0]!.body).toEqual({ url: VIDEO, wait: 90 });
+    fake.calls = [];
+    for (const name of ["read_link", "video_probe", "video_subs", "video_sheet", "video_song"]) await call(name, { url: name === "read_link" ? PAGE : VIDEO });
+    expect(fake.calls.filter((c) => c.method === "POST").map((c) => c.body)).toEqual([{ url: PAGE }, { url: VIDEO }, { url: VIDEO }, { url: VIDEO }, { url: VIDEO }]);
+  });
+
+  test("a host's join is given the request with the background fields: read without speculative, the probe with it", async () => {
+    const reads: unknown[] = [];
+    const probes: unknown[] = [];
+    const join = { read: async (req: unknown) => (reads.push(req), fake.read(PAGE)), probe: async (url: string, o: unknown) => (probes.push([url, o]), { id: "x", title: "Joined" }) };
+    await call("read_link", { url: PAGE }, { priority: "background", join });
+    await call("video_probe", { url: VIDEO }, { priority: "background", join });
+    expect(reads).toEqual([{ url: PAGE, wait: 120 }]);
+    expect(probes).toEqual([[VIDEO, { speculative: true, wait: 120 }]]);
+  });
+
+  test("a busy answer is worded for a scheduled run in background, for whoever asked otherwise", async () => {
+    const bg = textOf(await call("video_probe", { url: BUSY }, { priority: "background" }));
+    expect(bg).toEndWith("It should free up in about 3 minutes. This run is scheduled and nobody is waiting on it: the media service is busy for this site, so try it again later in this run or leave it, rather than trying again and again.");
+    expect(textOf(await call("video_probe", { url: BUSY }))).toEndWith("Tell whoever asked that it is busy right now and roughly how long, rather than trying again and again.");
+    expect(textOf(await call("video_probe", { url: BUSY }, { priority: "background", wording: { busy: "Leave it." } }))).toEndWith("Leave it.");
+  });
+
+  test("the client's timeout grows by the wait asked for", async () => {
+    const slow = Bun.serve({ port: 0, fetch: async () => (await Bun.sleep(600), Response.json({ id: "x", title: "Slow" })) });
+    try {
+      const c = new Porchkit({ url: `http://127.0.0.1:${slow.port}`, token: TOKEN, timeoutMs: 200 });
+      const e = await c.probe(VIDEO).catch((x: unknown) => x);
+      expect(e).toBeInstanceOf(PorchkitError);
+      expect((e as PorchkitError).code).toBe("timeout");
+      expect((await c.probe(VIDEO, { wait: 1 })).title).toBe("Slow");
+    } finally {
+      slow.stop(true);
+    }
   });
 });
 
@@ -259,13 +307,91 @@ describe("another source for a video tool", () => {
     video_song: { sources: [{ arg: "file", schema: { file: z.string().optional() }, handle: async (a, c) => ({ content: [{ type: "text", text: `song of ${String(a.file)} at ${String(c.at)}` }] }) }], oneOf: "One of url or file, please." },
   };
 
-  test("its schema is offered; a call names exactly one source; shared checks run before its handler", async () => {
+  test("a whole-call source: its schema is offered; a call names exactly one source; shared checks run before its handler", async () => {
     expect(Object.keys(tool("video_sheet", { video: sources }).inputSchema)).toEqual(["url", "file", "every", "count", "scene", "from", "to", "grid", "source", "later"]);
     expect(textOf(await call("video_sheet", { file: "a.mp4", count: 4 }, { video: sources }))).toBe(`sheet of a.mp4: {"ok":true,"count":4,"scene":false,"grid":{"cols":4,"rows":4},"gridGiven":false}`);
     expect(textOf(await call("video_sheet", { file: "a.mp4", url: VIDEO }, { video: sources }))).toBe("Give exactly one of url or file.");
     expect(textOf(await call("video_sheet", { file: "a.mp4", from: "x" }, { video: sources }))).toStartWith("from is not a time");
     expect(textOf(await call("video_song", { file: "a.mp3", at: 30 }, { video: sources }))).toBe("song of a.mp3 at 30");
     expect(textOf(await call("video_song", {}, { video: sources }))).toBe("One of url or file, please.");
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  /** A source resolving `clip` to VIDEO (or refusing "gone"), recording the tools that asked. */
+  const resolving = (asked: string[]) => {
+    const s = {
+      arg: "clip",
+      schema: { clip: z.string().optional() },
+      resolve: async (a: Record<string, unknown>, ctx: { tool: string }) => (asked.push(ctx.tool), a.clip === "gone" ? { content: [{ type: "text" as const, text: "No such clip." }], isError: true } : VIDEO),
+    };
+    return { video_probe: { sources: [s] }, video_subs: { sources: [s] }, video_sheet: { sources: [s] }, video_song: { sources: [s] } };
+  };
+
+  test("a resolving source: probe, subs, sheet and song go on with its URL on their own path (join, onAnswer, priority)", async () => {
+    const asked: string[] = [];
+    const used: unknown[] = [];
+    const cfg: Partial<PorchkitToolsConfig> = { video: resolving(asked), priority: "background", onAnswer: (a) => used.push({ url: a.url, source: a.source }) };
+    expect(textOf(await call("video_probe", { clip: "c1" }, cfg))).toStartWith("Title: An example clip");
+    expect(textOf(await call("video_subs", { clip: "c1", to: "1:00" }, cfg))).toBe("subtitles (en), 3 line(s), start–01:00:\n[00:01] One.\n[00:05] Two.");
+    expect(images(await call("video_sheet", { clip: "c1", count: 4 }, cfg))).toHaveLength(1);
+    expect(textOf(await call("video_song", { clip: "c1", at: 10 }, cfg))).toStartWith("Song (Shazam): Example Song");
+    expect(asked).toEqual(["video_probe", "video_subs", "video_sheet", "video_song"]);
+    expect(fake.of("/media/probe")[0]!.body).toEqual({ url: VIDEO, speculative: true, wait: 120 });
+    expect(fake.of("/media/subs")[0]!.body).toEqual({ url: VIDEO, wait: 120 });
+    expect(fake.of("/media/sheet")[0]!.body).toEqual({ url: VIDEO, count: 4, wait: 120 });
+    expect(fake.of("/media/song")[0]!.body).toEqual({ url: VIDEO, at: 10, wait: 120 });
+    expect(used).toEqual([{ url: VIDEO, source: { argument: "clip", value: "c1" } }]);
+  });
+
+  test("a resolving source's error is the answer; its own checks first; nothing reaches porchkit", async () => {
+    const asked: string[] = [];
+    const cfg = { video: resolving(asked) };
+    for (const name of ["video_probe", "video_subs", "video_sheet", "video_song"]) expect(textOf(await call(name, { clip: "gone" }, cfg))).toBe("No such clip.");
+    expect(textOf(await call("video_sheet", { clip: "c1", every: 1, count: 2 }, cfg))).toStartWith("Give one spacing");
+    expect(textOf(await call("video_probe", { clip: "c1", url: VIDEO }, cfg))).toBe("Give exactly one of url or clip.");
+    expect(asked).toHaveLength(4);
+    expect(fake.calls).toHaveLength(0);
+  });
+});
+
+describe("signedLink", () => {
+  const signed: string[] = [];
+  const cfg = (): Partial<PorchkitToolsConfig> => ({
+    signedLink: {
+      argument: "asset",
+      describe: "Or: an asset id the host can turn into a short-lived link",
+      sign: async (id, ctx) => {
+        signed.push(`${ctx.tool} ${id}`);
+        if (id === "private") throw new Error("not visible here");
+        return id === "odd" ? "ftp://nope" : `${SIGNED}${id}`;
+      },
+    },
+  });
+  beforeEach(() => {
+    signed.length = 0;
+  });
+
+  test("every video tool takes the argument, read_link does not", () => {
+    for (const name of ["video_probe", "video_subs", "video_sheet", "video_song"]) expect(Object.keys(tool(name, cfg()).inputSchema)).toContain("asset");
+    expect(Object.keys(tool("read_link", cfg()).inputSchema)).not.toContain("asset");
+  });
+
+  test("probe, subs, sheet and song sign the id and send the link as the url", async () => {
+    await call("video_probe", { asset: "a1" }, cfg());
+    await call("video_subs", { asset: "a1", lang: "en" }, cfg());
+    expect(images(await call("video_sheet", { asset: "a1", scene: true }, cfg()))).toHaveLength(1);
+    await call("video_song", { asset: "a1" }, cfg());
+    expect(signed).toEqual(["video_probe a1", "video_subs a1", "video_sheet a1", "video_song a1"]);
+    expect(fake.of("/media/probe")[0]!.body).toEqual({ url: `${SIGNED}a1` });
+    expect(fake.of("/media/subs")[0]!.body).toEqual({ url: `${SIGNED}a1`, lang: "en" });
+    expect(fake.of("/media/sheet")[0]!.body).toEqual({ url: `${SIGNED}a1`, scene: true });
+    expect(fake.of("/media/song")[0]!.body).toEqual({ url: `${SIGNED}a1` });
+  });
+
+  test("a refused or odd signing is an error, and nothing is looked at", async () => {
+    expect(textOf(await call("video_probe", { asset: "private" }, cfg()))).toBe("No link could be had for that asset (not visible here), so nothing was looked at.");
+    expect(textOf(await call("video_song", { asset: "odd" }, cfg()))).toBe("No link could be had for that asset, so nothing was looked at.");
+    expect(textOf(await call("video_subs", {}, cfg()))).toBe("Give exactly one of url or asset.");
     expect(fake.calls).toHaveLength(0);
   });
 });

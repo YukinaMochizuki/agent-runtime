@@ -1,28 +1,24 @@
 /**
  * The client for porchkit, a media relay: it reads links (posts, pages, raw text, accounts) and looks at videos
- * (probe, subtitles, contact sheets, song recognition) on its caller's behalf, keeps each site's request budget and
- * caches what it fetched. A caller reaches it with a bearer token.
+ * (probe, subtitles, contact sheets, song recognition) on its caller's behalf. A caller reaches it with a bearer token.
  *
- * Only the calls the looking tools need are here (porchkit's README is the reference):
+ * The calls the looking tools make, and what they send:
  *
- *   POST /read {url, speculative?, comments?, video?, offset?, wait?}
- *                                                a link read: kind post | page | raw | account; a post's images, a
- *                                                page's whole text and an account's avatar are file keys, served by
- *                                                GET /files/<key>; 502 upstream_shell: the page is only a
- *                                                JavaScript shell
- *   POST /media/probe {url, speculative?, wait?} what the video is
- *   POST /media/subs  {url, lang?, wait?}        `[mm:ss] line` text
+ *   POST /read {url, comments?, video?, offset?, wait?}   a link read: kind post | page | raw | account; images and
+ *                                                          whole texts are file keys, fetched with GET /files/<key>
+ *                                                          (`speculative?` too, for a host's own look-ahead: a
+ *                                                          speculative read says less, so the tools never send it)
+ *   POST /media/probe {url, speculative?, wait?}           what the video is
+ *   POST /media/subs  {url, lang?, wait?}                  `[mm:ss] line` text
  *   POST /media/sheet {url, every|count|scene, from?, to?, grid?, source?, wait?}
- *                                                contact sheets: `/media/sheets/<id>/<n>.jpg` (bearer) and a text
- *                                                index; 409 needs_file: the download it needs has started
- *   GET  /media/fetch/<key>                      that download's progress
- *   POST /media/song {url, at?, wait?}           the song a video plays (Shazam); `{found: false}` when unknown
- *   GET  /files/<key>                            a file of its cache, with Range
+ *                                                          contact sheets (paths fetched with GET) and a text index;
+ *                                                          409 needs_file: a download it needs has started
+ *   GET  /media/fetch/<key>                                that download's progress
+ *   POST /media/song {url, at?, wait?}                     the song a video plays; `{found: false}` when unknown
+ *   GET  /files/<key>                                      a file
  *
- * PRIORITY. A request somebody waits on is sent as it is. Background work (a scheduled run nobody watches) passes
- * `wait` (seconds it may queue for its site's budget) and, where porchkit takes it, `speculative` (it then gets a
- * slot only while the site's budget is at most half used, leaving the rest to people), and treats a final 429 as
- * "later" (`CallOptions`).
+ * `wait` is how long a request may queue for its site's request budget; `speculative` marks a request as lower
+ * priority than people's (`CallOptions`). Which calls carry them is the tools' choice (index.ts, PRIORITY).
  *
  * Errors are `{error, detail, ...}`; `PorchkitError` carries them, and `describe` (text.ts) turns one into a plain
  * sentence for the model. A URL porchkit answered with (a sheet's) is fetched here with the token and never shown to
@@ -35,13 +31,13 @@ export interface PorchkitClientConfig {
   /** The base URL, without a trailing slash. */
   url: string;
   token: string;
-  /** How long one API call may take (a probe can take up to porchkit's own 90 s extract limit). Default 120 s. */
+  /** How long one API call may take (default 120 s; a probe of a long video can take most of that). */
   timeoutMs?: number;
 }
 
 /** Per-call options: priority (`speculative`, `wait`) and cancellation. */
 export interface CallOptions {
-  /** Mark the request speculative (only on the endpoints that take it: /read, /media/probe). */
+  /** Lower priority than people's requests; sent only where porchkit takes it (/read, /media/probe). */
   speculative?: boolean;
   /** Seconds the request may wait in its site's queue for budget (0 to 300). Lengthens the call's timeout by as much. */
   wait?: number;
@@ -182,7 +178,7 @@ export interface PostAuthor {
 
 export interface PostImage {
   type: "image";
-  /** Null: listed, not fetched (past porchkit's 10 per post, or too large). */
+  /** Null: listed, not fetched. */
   key: string | null;
   width?: number | null;
   height?: number | null;

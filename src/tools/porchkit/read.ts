@@ -18,14 +18,17 @@ import { describeRead, probeText, songText, timeLabel, type PorchkitWording } fr
  *   account  a social profile: name and @handle, verified / private, the link, the counts the site gave (a missing
  *            one is said to be missing, never filled in), its ids, the bio, the avatar as an image block.
  *
- * AN EMPTY READ IS NOT A PAGE (`emptyRead`). porchkit answers a JavaScript shell as 502 `upstream_shell`; what still
- * gets through is caught here, and read_link answers an error instead of a page, so nothing is judged from
+ * AN EMPTY READ IS NOT A PAGE (`emptyRead`). porchkit answers a JavaScript shell as an error itself; what still gets
+ * through is caught here, and read_link answers an error instead of a page, so nothing is judged from
  * "Please wait...":
- * - a page or raw text that is a JavaScript shell: short text that is a shell's own words and little else
+ * - always: a page or raw text that is a JavaScript shell, short text that is a shell's own words and little else
  *   (`shellText`: `SHELL_MARKERS`, the same list and rule as porchkit's own), or, for a page, no text and a title
  *   that is one;
- * - a page with no text, title or not; a page with almost no text (under `MIN_TEXT` characters) and no title. A short
- *   page with a title is a page, and raw text is never judged by its length (a short JSON answer is an answer).
+ * - and only for a page that carries nothing else (no title, no videos, images or links) and is not a read-on (an
+ *   `offset` read, whose last part may be short): no text at all, or almost none (under `MIN_TEXT` characters, and
+ *   no CJK text, where a few characters say a lot).
+ * A page with a title, a gallery of images, a video page with no text, the short end of a long page, and raw text of
+ * any length (a short JSON answer is an answer) are rendered as they are.
  */
 
 /** The most images one read_link call returns (a post's, its videos' posters and sheets, the quoted post's). */
@@ -36,8 +39,9 @@ export const MAX_LISTED_IMAGES = 10;
 
 // ---- the empty-read guard -----------------------------------------------------------------------------------
 
-/** A page with less text than this (whitespace collapsed) and no title is empty: a failed read. */
+/** A bare page (`emptyRead`) with less text than this (whitespace collapsed, no CJK in it) is empty: a failed read. */
 export const MIN_TEXT = 20;
+const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 /** A JavaScript shell's own words, lower-case (porchkit's list), matched in text under `SHELL_MAX`. */
 export const SHELL_MARKERS = [
   "please wait",
@@ -79,9 +83,10 @@ export function shellText(text: string): boolean {
 
 /**
  * Why an answer is not a read, as a `PorchkitError` read_link answers instead (`upstream_shell` for a shell, as
- * porchkit's own; `empty_read` for no text), or null when it is a read. Posts and accounts are never judged here.
+ * porchkit's own; `empty_read` for a page with nothing in it), or null when it is a read. Posts and accounts are never
+ * judged here. `offset`: the character the read started from (a read-on is never judged by its length).
  */
-export function emptyRead(a: ReadAnswer): PorchkitError | null {
+export function emptyRead(a: ReadAnswer, opts: { offset?: number } = {}): PorchkitError | null {
   if (a.kind !== "page" && a.kind !== "raw") return null;
   const body = a.kind === "page" ? (a.markdown ?? "") : (a.text ?? "");
   const title = a.kind === "page" ? (a.title ?? "") : "";
@@ -90,8 +95,13 @@ export function emptyRead(a: ReadAnswer): PorchkitError | null {
   if (shellText(body) || (a.kind === "page" && !t && shellText(title))) {
     return new PorchkitError(502, "upstream_shell", `it holds only a JavaScript shell ("${t || title.trim()}"), not what the link shows`);
   }
-  if (a.kind === "page" && !t) return new PorchkitError(502, "empty_read", "it holds no text");
-  if (a.kind === "page" && t.length < MIN_TEXT && !title.trim()) return new PorchkitError(502, "empty_read", `it holds almost no text ("${t}")`);
+  if (a.kind !== "page") return null;
+  const readOn = (opts.offset ?? 0) > 0 || (a.offset ?? 0) > 0;
+  const carries = !!title.trim() || !!a.videos?.length || !!a.images?.length || !!a.links?.length;
+  if (readOn || carries) return null;
+  if (!t) return new PorchkitError(502, "empty_read", "it holds no text");
+  // A few CJK characters are a sentence: "almost no text" is judged on other scripts only.
+  if (t.length < MIN_TEXT && !CJK.test(t)) return new PorchkitError(502, "empty_read", `it holds almost no text ("${t}")`);
   return null;
 }
 

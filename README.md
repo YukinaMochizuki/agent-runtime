@@ -36,12 +36,16 @@ the tools.
 
 `porchkitTools(cfg)` is the client and the tools in one: a link read as text with a post's images as
 images, a video's probe, subtitles, contact sheets (as images) and song. The host gives porchkit's URL and
-its token (or a client of its own), a `priority` (`interactive`, or `background` for a run nobody waits
-on: requests then queue for the site's budget and never take its last half), and which tools. It can
-answer a request itself (`join`: work it already started), hear what was used (`onAnswer`), give its own
-sentences (`wording`, `readOnNote`, `retryHint`), and add other sources to a video tool besides `url`
-(`video.<tool>.sources`: an argument, its schema and a handler, after the tool's own checks). An answer
-that holds nothing (a JavaScript shell, an empty page) is an error the model is told about, never a page.
+its token (or a client of its own), which tools, and a `priority`: `interactive` sends requests as they
+are; `background`, for a run nobody waits on, sends `wait` (how long a request may queue for its site's
+budget) on every call and marks only the video probe `speculative` (lower priority; a probe answers the
+same). A link read is never speculative, so read_link says the same in both modes; in background a "busy"
+answer is worded for a scheduled run. The host can answer a request itself (`join`: work it already
+started), hear what was used (`onAnswer`), give its own sentences (`wording`, `readOnNote`, `retryHint`),
+and add other sources to a video tool besides `url`: one that resolves to a URL the tool then uses on its
+normal path (`video.<tool>.sources` with `resolve`, or `signedLink`: an id the host turns into a
+short-lived link), or, for something that is not a URL at all, one that makes the whole call (`handle`).
+A JavaScript shell porchkit lets through is an error the model is told about, never a page.
 
 ### The tool boundary
 

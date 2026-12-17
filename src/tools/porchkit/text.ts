@@ -24,7 +24,19 @@ export interface PorchkitWording {
   relay: string;
   /** Appended to a song line that has a track key, after "track 123": e.g. which tool plays it. Default none. */
   trackNote?: string;
+  /** The last sentence of a "busy" answer (a final 429): what to do about it. Default: tell whoever asked. */
+  busy?: string;
+  /** What a low-priority request is called when the budget turned it down. Default "a look-ahead". */
+  lookAhead?: string;
 }
+
+export const DEFAULT_BUSY = "Tell whoever asked that it is busy right now and roughly how long, rather than trying again and again.";
+
+/** The wording a background run starts from (`priority: "background"`): nobody is waiting on its answers. */
+export const BACKGROUND_WORDING: Partial<PorchkitWording> = {
+  busy: "This run is scheduled and nobody is waiting on it: the media service is busy for this site, so try it again later in this run or leave it, rather than trying again and again.",
+  lookAhead: "a background request",
+};
 
 export const DEFAULT_WORDING: PorchkitWording = {
   unauthorized: "The media service refused this agent's credentials; whoever runs it needs to check its token. Nothing was fetched.",
@@ -106,9 +118,9 @@ function rateLimited(e: PorchkitError, w: PorchkitWording, what: string, after =
     e.body.reason === "backoff"
       ? "the site asked it to slow down, so it is leaving that site alone for a while"
       : e.body.reason === "speculative"
-        ? "that budget is more than half used, so a look-ahead was turned down"
+        ? `that budget is more than half used, so ${w.lookAhead ?? "a look-ahead"} was turned down`
         : "that budget is used up for now";
-  return `Not now: ${what} through ${w.connection}${after}, which keeps a request budget for each site, and ${why}. It should free up in ${wait}. Tell whoever asked that it is busy right now and roughly how long, rather than trying again and again.`;
+  return `Not now: ${what} through ${w.connection}${after}, which keeps a request budget for each site, and ${why}. It should free up in ${wait}. ${w.busy ?? DEFAULT_BUSY}`;
 }
 
 const sentence = (detail: string) => detail.trim().replace(/\.?$/, ".");
