@@ -8,7 +8,8 @@
     "./claude": "./src/claude/index.ts",
     "./openai-compat": "./src/openai-compat/index.ts",
     "./convert": "./src/convert/index.ts",
-    "./tools/web": "./src/tools/web.ts"
+    "./tools/web": "./src/tools/web.ts",
+    "./tools/porchkit": "./src/tools/porchkit/index.ts"
   },
   "files": [
     "src"

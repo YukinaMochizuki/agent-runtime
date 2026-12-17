@@ -21,14 +21,27 @@ agent-runtime/openai-compat
                          any OpenAI-compatible endpoint, on an agent loop written here
 agent-runtime/convert    carry a conversation between the two drivers (a Claude Code session ⇄ ModelMessage[])
 agent-runtime/tools/web  web_search / web_scrape / web_fetch, configured by the host
+agent-runtime/tools/porchkit
+                         read_link / video_probe / video_subs / video_sheet / video_song through a porchkit
+                         media relay, configured by the host
 ```
 
 ### Shared tools (`agent-runtime/tools/*`)
 
 Most tools belong to a host, because they act on its own concepts (workstream's boxes, a chat's
 messages). A tool lives here instead when it needs no host store or state and more than one host wants
-it: today that is outbound web access. Such a module reads no environment; the host passes in its
-configuration (API keys, endpoints) and decides which runs get the tools.
+it: today that is outbound web access, and looking at links and videos through porchkit. Such a module
+reads no environment; the host passes in its configuration (API keys, endpoints) and decides which runs get
+the tools.
+
+`porchkitTools(cfg)` is the client and the tools in one: a link read as text with a post's images as
+images, a video's probe, subtitles, contact sheets (as images) and song. The host gives porchkit's URL and
+its token (or a client of its own), a `priority` (`interactive`, or `background` for a run nobody waits
+on: requests then queue for the site's budget and never take its last half), and which tools. It can
+answer a request itself (`join`: work it already started), hear what was used (`onAnswer`), give its own
+sentences (`wording`, `readOnNote`, `retryHint`), and add other sources to a video tool besides `url`
+(`video.<tool>.sources`: an argument, its schema and a handler, after the tool's own checks). An answer
+that holds nothing (a JavaScript shell, an empty page) is an error the model is told about, never a page.
 
 ### The tool boundary
 
