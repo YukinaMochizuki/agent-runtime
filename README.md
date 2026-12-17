@@ -21,14 +21,31 @@ agent-runtime/openai-compat
                          any OpenAI-compatible endpoint, on an agent loop written here
 agent-runtime/convert    carry a conversation between the two drivers (a Claude Code session ⇄ ModelMessage[])
 agent-runtime/tools/web  web_search / web_scrape / web_fetch, configured by the host
+agent-runtime/tools/porchkit
+                         read_link / video_probe / video_subs / video_sheet / video_song through a porchkit
+                         media relay, configured by the host
 ```
 
 ### Shared tools (`agent-runtime/tools/*`)
 
 Most tools belong to a host, because they act on its own concepts (workstream's boxes, a chat's
 messages). A tool lives here instead when it needs no host store or state and more than one host wants
-it: today that is outbound web access. Such a module reads no environment; the host passes in its
-configuration (API keys, endpoints) and decides which runs get the tools.
+it: today that is outbound web access, and looking at links and videos through porchkit. Such a module
+reads no environment; the host passes in its configuration (API keys, endpoints) and decides which runs get
+the tools.
+
+`porchkitTools(cfg)` is the client and the tools in one: a link read as text with a post's images as
+images, a video's probe, subtitles, contact sheets (as images) and song. The host gives porchkit's URL and
+its token (or a client of its own), which tools, and a `priority`: `interactive` sends requests as they
+are; `background`, for a run nobody waits on, sends `wait` (how long a request may queue for its site's
+budget) on every call and marks only the video probe `speculative` (lower priority; a probe answers the
+same). A link read is never speculative, so read_link says the same in both modes; in background a "busy"
+answer is worded for a scheduled run. The host can answer a request itself (`join`: work it already
+started), hear what was used (`onAnswer`), give its own sentences (`wording`, `readOnNote`, `retryHint`),
+and add other sources to a video tool besides `url`: one that resolves to a URL the tool then uses on its
+normal path (`video.<tool>.sources` with `resolve`, or `signedLink`: an id the host turns into a
+short-lived link), or, for something that is not a URL at all, one that makes the whole call (`handle`).
+A JavaScript shell porchkit lets through is an error the model is told about, never a page.
 
 ### The tool boundary
 
