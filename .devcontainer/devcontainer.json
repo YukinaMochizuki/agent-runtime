@@ -1,0 +1,10 @@
+{
+  "name": "agent-runtime",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  // Runs when a warm checkout is prepared: bun, and the dependencies.
+  "updateContentCommand": "mise trust && mise install && bun install --frozen-lockfile",
+  // Runs in every new box: next to nothing on a current warm checkout, and what the lockfile changed since.
+  "postCreateCommand": "mise trust && mise install && bun install --frozen-lockfile"
+}
