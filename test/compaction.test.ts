@@ -3,6 +3,7 @@ import type { ModelMessage } from "ai";
 import { unansweredCalls } from "../src/openai-compat/backend.ts";
 import { withCacheBreakpoints } from "../src/openai-compat/cache.ts";
 import { malformedHistory } from "../src/openai-compat/backend.ts";
+import { arrivalsMessage } from "../src/openai-compat/messages.ts";
 import { defaultCompactor, estimateTokens, prune, pruneAllButLastStep, splitRecent, SUMMARY_PREFIX, TOOL_IMAGES_PREFIX, transcriptOf, turnStarts } from "../src/openai-compat/compaction.ts";
 
 const user = (text: string): ModelMessage => ({ role: "user", content: text });
@@ -22,6 +23,13 @@ function turn(ask: string, steps: number, prefix: string): ModelMessage[] {
 describe("where history may be cut", () => {
   test("a tool's image follow-up belongs to its turn, not a new one", () => {
     expect(turnStarts([user("a"), call("1"), result("1", "x"), images, said("ok"), user("b")])).toEqual([0, 5]);
+  });
+
+  test("what arrived mid-turn belongs to that turn: the request it was given stays the opening", () => {
+    const arrived = arrivalsMessage([{ author: "user", parts: [{ type: "text", text: "also this" }] }]);
+    const h = [user("a"), call("1"), result("1", "x"), arrived, call("2"), result("2", "x"), said("ok"), user("b")];
+    expect(turnStarts(h)).toEqual([0, 7]);
+    expect(splitRecent(h.slice(0, -1), 1).opening).toEqual(user("a"));
   });
 
   test("the last N steps are kept exactly, and the cut never separates a call from its result", () => {

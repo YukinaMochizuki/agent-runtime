@@ -14,6 +14,7 @@ transcript row, a message to deliver mid-turn), it asks the host through a small
 agent-runtime            the contract and the tool layer
   adapter.ts             BackendAdapter: one TURN per call (run / continueRun), streamed through callbacks
   tool.ts                ToolDef / ToolBundle / ToolResult: what a tool IS, independent of any SDK
+  message.ts             TurnMessage: a message with its author (the user, or the host)
   boundary.ts            the tool boundary: what runs around every call, in a fixed order
   effort.ts              the neutral reasoning-effort vocabulary
 agent-runtime/claude     the Claude Agent SDK driver
@@ -60,10 +61,30 @@ record start ─▶ run the handler (inside the host's per-call context) ─▶ 
                                        └──▶ record the throw, re-throw
 ```
 
-`append` is how a running turn hears about something that arrived while it worked: the host returns
-text (e.g. its inbox) or content blocks (text and images, in order), and they reach the model after the
-tool's own result, at the next tool call rather than after the turn ends. Recording is best-effort and
-never breaks the call.
+`append` adds something about the call to its result: text, or content blocks (text and images, in order),
+after the tool's own content. Recording is best-effort and never breaks the call.
+
+### Messages with an author
+
+What a model reads inside a tool's result it treats as data, and declines instructions found there, a
+person's included. So somebody's words are never appended to a result. A host hands them over as
+`TurnMessage`s, each with its author, `user` or `host` (anything that is not the user: another agent's
+report, a notice), and the driver tells the model which is which:
+
+- `arrivals` on the boundary is how a running turn hears what arrived while it worked. It is asked once per
+  batch of tool calls, after the last has its result, and only when another model request follows.
+  What a stop kept from reaching the conversation after all comes back through `undelivered`.
+- `messages` on a turn's input opens the turn with several, in one model request, in place of `prompt`.
+
+| | Claude | OpenAI-compatible |
+|---|---|---|
+| `user` | a user text block of its own; mid-turn, Claude Code says the user sent it while the agent worked | under `[Message from the user]`; alone at a turn's start, a plain user message |
+| `host` | marked by Claude Code as not from the user | under `[Message NOT from the user]` |
+
+On Claude the author is a field of the message, so no text can change it. On an OpenAI-compatible endpoint
+it is a header line the driver writes, and a line of a message that imitates one is escaped. Claude Haiku
+4.5 takes no system message mid-conversation, so Claude Code puts what arrives mid-turn into the tool result
+as a reminder there.
 
 ### Images in a turn
 
@@ -74,6 +95,7 @@ works exactly as before. Where an image can reach the model:
 | From | Claude | OpenAI-compatible (`vision: true`) |
 |---|---|---|
 | the prompt | content blocks of the opening user message, on `run` and on a resume | content parts of the opening user message |
+| `messages`, `arrivals` | content blocks of that message | content parts of the user message they are in |
 | a tool's result, or `append` | image blocks inside the `tool_result`, after the tool's text | named in the tool message's text, sent in a user message right after the tool results |
 
 On Claude a resume keeps earlier images in the session's history (Claude Code stores them). On an
@@ -134,11 +156,12 @@ Conversation ids are not portable between drivers, but a conversation is: `claud
 Claude Code session (or its part after a position) as the `ModelMessage[]` the OpenAI-compatible driver
 keeps, and `appendToClaudeSession` writes `ModelMessage[]` onto a session (a new one, or after the latest
 entry of an existing one), which the CLI then resumes. Text, images and every tool call with its result
-carry, tool names and ids mapped to each side's form; reasoning does not (it is signed by the model that
-wrote it), nor do Claude Code's own lines (image paths on the host, a local command's echo). Appending
-only what a session lacks keeps the rest of it native: the CLI still sends its own signed thinking and the
-same prompt prefix. Which conversation belongs to whom, and when to carry what, is the host's; the session
-file format this relies on is the CLI's, and `scripts/verify-convert-fake.ts` checks it against the real CLI.
+carry, tool names and ids mapped to each side's form, and so do a message's author and what arrived
+mid-turn; reasoning does not (it is signed by the model that wrote it), nor do Claude Code's own lines
+(image paths on the host, a local command's echo). Appending only what a session lacks keeps the rest
+of it native: the CLI still sends its own signed thinking and the same prompt prefix. Which conversation
+belongs to whom, and when to carry what, is the host's; the session file format this relies on is the
+CLI's, and `scripts/verify-convert-fake.ts` checks it against the real CLI.
 
 With `vision: false`, images already in a carried history are sent as notes too (`withoutImages`), as a new
 prompt's are; the store keeps them.

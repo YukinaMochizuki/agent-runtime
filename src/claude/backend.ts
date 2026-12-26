@@ -68,6 +68,8 @@ export class ClaudeBackend implements BackendAdapter {
       configDir: this.opts.configDir ?? null,
       ...(this.opts.settings ? { settings: this.opts.settings } : {}),
       prompt: input.prompt,
+      ...(input.messages?.length ? { messages: input.messages } : {}),
+      ...(this.opts.boundary ? { boundary: this.opts.boundary } : {}),
       // By default the system prompt is the conversation's: a resume keeps the one it started with (Claude
       // Code replays its recorded copy). With `liveSystemPrompt` it is the turn's: see the option.
       ...(this.opts.liveSystemPrompt
@@ -116,7 +118,7 @@ export class ClaudeBackend implements BackendAdapter {
     if (model !== session.currentModel) session.setModel(model);
     const effort = input.effort ?? null;
     if (effort !== session.currentEffort) session.setEffort(effort);
-    const r = await session.send(input.prompt, {
+    const r = await session.send(input.messages?.length ? { messages: input.messages } : input.prompt, {
       onToken: opts.onToken,
       onTool: opts.onTool,
       onToolDraft: opts.onToolDraft,

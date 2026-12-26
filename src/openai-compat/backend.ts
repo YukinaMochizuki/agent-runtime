@@ -4,8 +4,10 @@ import { z } from "zod";
 import { LostSessionError, type AdapterContinueInput, type AdapterRunInput, type AdapterRunOptions, type AdapterRunResult, type BackendAdapter, type CompactionEvent, type TurnUsage } from "../adapter.ts";
 import { runAtBoundary, type ToolBoundary } from "../boundary.ts";
 import type { EffortLevel } from "../effort.ts";
+import type { TurnMessage } from "../message.ts";
 import type { Prompt, ToolBundle, ToolDef, ToolResult } from "../tool.ts";
 import { withCacheBreakpoints } from "./cache.ts";
+import { arrivalsMessage, contentParts, inParts, openingMessage } from "./messages.ts";
 import { defaultCompactor, estimateTokens, SUMMARY_INSTRUCTIONS, TOOL_IMAGES_PREFIX, type CompactionOptions } from "./compaction.ts";
 
 /**
@@ -185,16 +187,7 @@ export function toToolOutput(res: ToolResult, vision = false): { output: ToolRes
  */
 export function toUserMessage(prompt: Prompt, vision = false): UserModelMessage {
   if (typeof prompt === "string") return { role: "user", content: prompt };
-  return {
-    role: "user",
-    content: prompt.map((p) =>
-      p.type === "text"
-        ? { type: "text" as const, text: p.text }
-        : vision
-          ? { type: "file" as const, data: p.data, mediaType: p.mimeType }
-          : { type: "text" as const, text: `[an image (${p.mimeType}) was attached; this model does not take images, so it was not sent]` },
-    ),
-  };
+  return { role: "user", content: contentParts(prompt, vision) };
 }
 
 /**
@@ -296,7 +289,7 @@ export class OpenAICompatBackend implements BackendAdapter {
       messages.push(...msgs);
       await this.opts.store.append(id, msgs);
     };
-    await keep([toUserMessage(input.prompt, this.opts.vision)]);
+    await keep([input.messages?.length ? openingMessage(input.messages, !!this.opts.vision) : toUserMessage(input.prompt, this.opts.vision)]);
 
     let usage: TurnUsage = { model: modelId, costUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 };
     let text = "";
@@ -441,6 +434,16 @@ export class OpenAICompatBackend implements BackendAdapter {
         ]);
       }
       if (stopped !== null) throw stopped;
+      // Not after a stop: what the host hands over counts as delivered, and no request would carry it.
+      if (this.opts.boundary?.arrivals && !signal?.aborted) {
+        let arrived: TurnMessage[] | null = null;
+        try {
+          arrived = await this.opts.boundary.arrivals();
+        } catch {
+          // a hiccup in the host's inbox never breaks the turn; it can deliver at the next batch
+        }
+        if (arrived?.length) await keep([arrivalsMessage(inParts(arrived, !!this.opts.vision))]);
+      }
     }
     // Nothing follows the last model call here (no process to wait for), so the result is known exactly when
     // the run returns: `onResult` fires right before it, for a host that delivers from there.

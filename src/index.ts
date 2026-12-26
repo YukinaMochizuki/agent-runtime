@@ -10,6 +10,7 @@ export type {
   TurnUsage,
 } from "./adapter.ts";
 export { LostSessionError, usageOfFailedTurn, withTurnUsage } from "./adapter.ts";
+export type { TurnMessage } from "./message.ts";
 export { EFFORT_LEVELS, type EffortLevel } from "./effort.ts";
 export {
   err,

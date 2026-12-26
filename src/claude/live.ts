@@ -1,13 +1,15 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createSdkMcpServer, query, tool, type Query, type SDKMessage, type SDKUserMessage, type SpawnedProcess, type SpawnOptions } from "@anthropic-ai/claude-agent-sdk";
+import { createSdkMcpServer, query, tool, type Query, type SDKMessage, type SpawnedProcess, type SpawnOptions } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import { LostSessionError } from "../adapter.ts";
 import { runAtBoundary, type ToolBoundary } from "../boundary.ts";
 import type { EffortLevel } from "../effort.ts";
+import type { TurnMessage } from "../message.ts";
 import type { Prompt, ToolBundle, ToolDef, ToolResult } from "../tool.ts";
 import type { ClaudeTools } from "./mcp.ts";
-import { claudeContentBlocks, claudeQueryOptions, ClaudeTurn, LOST_SESSION_TEXT, type ClaudeTurnCallbacks, type RunClaudeAgentInput, type RunClaudeAgentResult } from "./sdk.ts";
+import { arrivalsHook, type ArrivalsTurn, ClaudeInput, claudeOpening, claudeUserMessage } from "./input.ts";
+import { claudeQueryOptions, ClaudeTurn, LOST_SESSION_TEXT, type ClaudeTurnCallbacks, type RunClaudeAgentInput, type RunClaudeAgentResult } from "./sdk.ts";
 
 /**
  * A RESIDENT Claude Code CLI: one process kept running across many turns of one conversation.
@@ -32,7 +34,8 @@ import { claudeContentBlocks, claudeQueryOptions, ClaudeTurn, LOST_SESSION_TEXT,
  * what the turn had done before the stop, as an interrupted turn in the Claude Code UI does. If the CLI does
  * not report the interrupted turn's `result` within `interruptTimeoutMs`, it can no longer be trusted to be
  * between turns: the session is CLOSED (process killed) and the turn rejects with the AbortError all the same.
- * A host tells the two apart by `alive` after the rejection.
+ * So is one stopped while a message that arrived mid-turn was still on its way into it: the CLI would run it
+ * as a turn of its own. A host tells the two apart by `alive` after the rejection.
  *
  * A FAILED turn (a non-success `result`, or an API error, which Claude Code reports as a "success" result
  * with `is_error`: credit too low, a 500, ...) rejects that turn with the turn's usage on the error and never
@@ -105,29 +108,6 @@ export function toolsFingerprint(bundles: ToolBundle<any>[]): string {
   return createHash("sha256").update(JSON.stringify(shape)).digest("hex");
 }
 
-/** A push-able async iterable: the CLI's streaming input, open until `close`. */
-class Inbox implements AsyncIterable<SDKUserMessage> {
-  private readonly queue: SDKUserMessage[] = [];
-  private wake: (() => void) | null = null;
-  private closed = false;
-  push(m: SDKUserMessage): void {
-    this.queue.push(m);
-    this.wake?.();
-  }
-  close(): void {
-    this.closed = true;
-    this.wake?.();
-  }
-  async *[Symbol.asyncIterator](): AsyncIterator<SDKUserMessage> {
-    for (;;) {
-      while (this.queue.length) yield this.queue.shift()!;
-      if (this.closed) return;
-      await new Promise<void>((r) => (this.wake = r));
-      this.wake = null;
-    }
-  }
-}
-
 const abortError = (): Error => new DOMException("This operation was aborted", "AbortError");
 
 /** The turn in flight. */
@@ -135,6 +115,8 @@ interface Running {
   turn: ClaudeTurn | null; // null while the model/effort are being applied, before the message is pushed
   opts: ClaudeSessionTurn;
   aborted: boolean;
+  /** What arrived during it and went to the CLI (`arrivalsHook`). */
+  sending: NonNullable<ArrivalsTurn["sending"]>;
   settle: (err: unknown, result?: RunClaudeAgentResult) => void;
 }
 
@@ -153,7 +135,7 @@ export class ClaudeSession {
   readonly systemPrompt: string | undefined;
 
   private readonly q: Query;
-  private readonly inbox = new Inbox();
+  private readonly inbox = new ClaudeInput();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private handlers = new Map<string, Map<string, ToolDef<any>>>();
   private running: Running | null = null;
@@ -199,6 +181,12 @@ export class ClaudeSession {
     // Callbacks are per turn, so stream events are always asked for.
     options.includePartialMessages = true;
     options.spawnClaudeCodeProcess = (o) => this.spawn(o);
+    // The boundary is the turn's, so it is looked up when a batch of its calls is done.
+    options.hooks = arrivalsHook(this.inbox, () => {
+      const running = this.running;
+      const boundary = running?.opts.boundary ?? this.opts.boundary;
+      return running && boundary ? { boundary, stopped: () => running.aborted, sending: running.sending } : null;
+    });
     this.q = query({ prompt: this.inbox, options });
     void this.pump();
   }
@@ -229,12 +217,13 @@ export class ClaudeSession {
   }
 
   /**
-   * Run one turn: push `prompt` as the next user message, resolve with the turn's conclusion when its
-   * `result` arrives. Rejects as `runClaudeAgent` does (a failed result: its error with the turn's usage;
-   * a missing resume: `LostSessionError`), with an AbortError when `turn.signal` stopped it, and at once
+   * Run one turn: push `prompt` as the next user message (or the messages that open it, with their
+   * authors), resolve with the turn's conclusion when its `result` arrives. Rejects as
+   * `runClaudeAgent` does (a failed result: its error with the turn's usage; a missing resume:
+   * `LostSessionError`), with an AbortError when `turn.signal` stopped it, and at once
    * when a turn is already running or the session is not alive.
    */
-  send(prompt: Prompt, turn: ClaudeSessionTurn = {}): Promise<RunClaudeAgentResult> {
+  send(prompt: Prompt | { messages: TurnMessage[] }, turn: ClaudeSessionTurn = {}): Promise<RunClaudeAgentResult> {
     if (!this.alive) return Promise.reject(this.failure instanceof Error ? this.failure : new Error("Claude session is not alive"));
     if (this.running) return Promise.reject(new Error("Claude session: a turn is already running"));
     if (turn.signal?.aborted) return Promise.reject(abortError());
@@ -253,17 +242,30 @@ export class ClaudeSession {
             void this.kill();
           }
         }, this.opts.interruptTimeoutMs ?? 5_000);
-        this.q.interrupt().catch(() => {
-          if (this.running === running) {
-            running.settle(running.turn?.failure(abortError()) ?? abortError());
-            void this.kill();
-          }
-        });
+        const giveUp = (): void => {
+          running.settle(running.turn?.failure(abortError()) ?? abortError());
+          void this.kill();
+        };
+        // A message that arrived mid-turn and that the CLI has not taken into it would run as a turn of its
+        // own, and its result be taken for the next `send`'s. So a stop that finds one closes the session.
+        // One still being written may land behind the interrupt, where no receipt names it (its sender,
+        // `arrivalsHook`, tells the host).
+        if ([...running.sending.values()].some((m) => !m.written)) return giveUp();
+        this.q.interrupt().then(
+          (receipt) => {
+            const queued = (receipt?.still_queued ?? []).flatMap((uuid) => running.sending.get(uuid)?.message ?? []);
+            if (!queued.length) return;
+            giveUp();
+            (turn.boundary ?? this.opts.boundary)?.undelivered?.(queued);
+          },
+          () => this.running === running && giveUp(),
+        );
       };
       const running: Running = {
         turn: null,
         opts: turn,
         aborted: false,
+        sending: new Map(),
         settle: (err, result) => {
           if (settled) return;
           settled = true;
@@ -326,7 +328,7 @@ export class ClaudeSession {
     return this.exited;
   }
 
-  private async start(running: Running, prompt: Prompt): Promise<void> {
+  private async start(running: Running, prompt: Prompt | { messages: TurnMessage[] }): Promise<void> {
     try {
       if (this.pendingModel) {
         const { model } = this.pendingModel;
@@ -354,6 +356,7 @@ export class ClaudeSession {
       return;
     }
     const cb = running.opts;
+    const opening = typeof prompt === "object" && "messages" in prompt ? claudeOpening(prompt.messages) : [claudeUserMessage(prompt)];
     running.turn = new ClaudeTurn(
       {
         onToken: cb.onToken,
@@ -371,14 +374,9 @@ export class ClaudeSession {
       this.opts.resumeSessionId,
       // The turn's own cost comes from its result (sdk.ts turnCostUsd); the process's previous total is
       // the fallback baseline for a CLI whose results do not state it.
-      { costBase: this.costSoFar },
+      { costBase: this.costSoFar, quietResults: opening.length - 1 },
     );
-    const message = {
-      type: "user",
-      message: { role: "user", content: typeof prompt === "string" ? prompt : claudeContentBlocks(prompt) },
-      parent_tool_use_id: null,
-    } as unknown as SDKUserMessage; // the block shapes are the Messages API's; the SDK types them from its own copy
-    this.inbox.push(message);
+    for (const m of opening) void this.inbox.push(m);
   }
 
   /** Read the CLI's messages for the life of the session, handing each to the turn in flight. */

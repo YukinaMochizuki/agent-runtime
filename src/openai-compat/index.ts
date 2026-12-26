@@ -26,6 +26,7 @@ export {
   type CompactionOptions,
   type Compactor,
 } from "./compaction.ts";
+export { ARRIVALS_PREFIX, HOST_HEADER, USER_HEADER } from "./messages.ts";
 export { withCacheBreakpoints } from "./cache.ts";
 export {
   DEFAULT_PROBE_MAX_OUTPUT_TOKENS,

@@ -1,4 +1,5 @@
 import type { EffortLevel } from "./effort.ts";
+import type { TurnMessage } from "./message.ts";
 import type { Prompt, ToolBundle } from "./tool.ts";
 
 /**
@@ -98,6 +99,12 @@ export interface AdapterRunInput<B extends ToolBundle<any> = ToolBundle> {
    * the model as images; a driver whose model cannot take them replaces each with a short note.
    */
   prompt: Prompt;
+  /**
+   * What opens the turn when it is not simply the user's one message: messages with their authors, in order
+   * (message.ts). They reach the model in one request, each told apart from the others. When given (and not
+   * empty), they are sent INSTEAD of `prompt`.
+   */
+  messages?: TurnMessage[];
   /** Optional per-run system prompt; absent = the driver's default. */
   systemPrompt?: string;
   /** Optional per-run model; absent = the driver's configured default. */

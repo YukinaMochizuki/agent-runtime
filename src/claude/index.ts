@@ -1,8 +1,8 @@
 export { ClaudeBackend, type ClaudeBackendOptions } from "./backend.ts";
 export { ClaudeSession, toolsFingerprint, type ClaudeSessionExit, type ClaudeSessionOptions, type ClaudeSessionTurn } from "./live.ts";
 export { adaptTools, wrapSdkTools, type AdaptToolsOptions, type ClaudeTools } from "./mcp.ts";
+export { claudeContentBlocks } from "./input.ts";
 export {
-  claudeContentBlocks,
   claudePrompt,
   claudeQueryOptions,
   claudeSubprocessEnv,
