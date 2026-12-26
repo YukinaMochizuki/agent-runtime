@@ -1,4 +1,5 @@
 import type { ModelMessage, ToolResultPart } from "ai";
+import { ARRIVALS_PREFIX } from "./messages.ts";
 
 /**
  * Keeping a conversation inside the model's context window, without throwing away the prompt cache.
@@ -105,11 +106,18 @@ export function isToolImages(m: ModelMessage): boolean {
   return first?.type === "text" && first.text.startsWith(TOOL_IMAGES_PREFIX);
 }
 
-/** Where each turn starts: a user message, unless it is the one carrying a tool's images. */
+/** Whether `m` carries what arrived while a turn ran (messages.ts): part of that turn, not the start of one. */
+export function isArrivals(m: ModelMessage): boolean {
+  if (m.role !== "user" || typeof m.content === "string") return false;
+  const first = m.content[0];
+  return first?.type === "text" && first.text === ARRIVALS_PREFIX;
+}
+
+/** Where each turn starts: a user message, unless it carries a tool's images or what arrived mid-turn. */
 export function turnStarts(messages: ModelMessage[]): number[] {
   const starts: number[] = [];
   messages.forEach((m, i) => {
-    if (m.role === "user" && !isToolImages(m)) starts.push(i);
+    if (m.role === "user" && !isToolImages(m) && !isArrivals(m)) starts.push(i);
   });
   return starts;
 }

@@ -13,8 +13,11 @@ import { dirname, join } from "node:path";
  *     latest message. A missing `uuid`, or a broken chain, silently cuts the history short; a missing
  *     `timestamp` makes the CLI refuse the session ("No conversation found"). `cwd`, `version`, `userType`
  *     and `isSidechain` are written as the CLI writes them; it does not depend on their values.
- *   - Only `user` and `assistant` entries are conversation. The rest are the CLI's (attachments, prompt
- *     snapshots, cost state, ...), and so is a user entry marked `isMeta` (the `[Image: source: …]` line).
+ *   - `user` and `assistant` entries are conversation, and so is a message that ARRIVED while a turn ran: an
+ *     `attachment` entry of type `queued_command`, its words in `attachment.prompt`. The rest are the CLI's
+ *     (other attachments, prompt snapshots, cost state, ...), and so is a user entry marked `isMeta` (the
+ *     `[Image: source: …]` line), except one that opens with `HOST_MESSAGE_PREFIX`: what a host sent as not
+ *     from the user (input.ts).
  *   - An assistant reply is written one entry per content block, all with its `message.id`: merged back here.
  *   - A COMPACTION writes a boundary whose `parentUuid` is null, then the summary as a user message; the
  *     chain from the latest message therefore ends at the summary, which is what the model works from.
@@ -25,7 +28,7 @@ import { dirname, join } from "node:path";
  * result is never returned without it. Either way the read holds some of what came before `after`, and
  * `afterFound` is false to say so.
  *
- * Writing: messages are APPENDED after the latest user or assistant entry, chained to it, so the CLI
+ * Writing: messages are APPENDED after the latest entry of the conversation, chained to it, so the CLI
  * resumes onto them; their timestamps come after every one already in the file. An appended assistant
  * message is labelled with a model id no Claude model has (`CONVERTED_MODEL`): Claude Code treats a
  * recorded model id as a claim about who wrote it (it drops another model's thinking). Nothing here may run
@@ -39,7 +42,14 @@ export type ClaudeBlock = { type: string; [k: string]: unknown };
 export interface ClaudeMessage {
   role: "user" | "assistant";
   content: string | ClaudeBlock[];
+  /** Who a user message is from, when not the user: a host's message (../message.ts). */
+  from?: "host";
+  /** The message arrived while a turn ran, during the tool calls answered just before it. */
+  midTurn?: true;
 }
+
+/** How Claude Code opens a message that is not from the user (`isSynthetic`), in the request and in the file. */
+export const HOST_MESSAGE_PREFIX = "[MESSAGE FROM NON-USER SOURCE - NOT USER INPUT]\n";
 
 /** The model id appended assistant messages are recorded under: not a Claude model's. */
 export const CONVERTED_MODEL = "converted";
@@ -103,9 +113,36 @@ interface Entry {
   isMeta?: boolean;
   timestamp?: string;
   message?: { id?: string; role?: string; content?: string | ClaudeBlock[] };
+  attachment?: { type?: string; prompt?: string | ClaudeBlock[]; isMeta?: boolean; origin?: { kind?: string } };
 }
 
-const isConversation = (e: Entry): boolean => (e.type === "user" || e.type === "assistant") && !!e.uuid && e.isSidechain !== true;
+const isArrival = (e: Entry): boolean => e.type === "attachment" && e.attachment?.type === "queued_command" && e.attachment.prompt !== undefined;
+const isConversation = (e: Entry): boolean => (e.type === "user" || e.type === "assistant" || isArrival(e)) && !!e.uuid && e.isSidechain !== true;
+
+/** `content` without the line that marks it as a host's; null when it has none. */
+function hostContent(content: string | ClaudeBlock[]): string | ClaudeBlock[] | null {
+  if (typeof content === "string") return content.startsWith(HOST_MESSAGE_PREFIX) ? content.slice(HOST_MESSAGE_PREFIX.length) : null;
+  const [first, ...rest] = content;
+  if (first?.type !== "text" || typeof first.text !== "string" || !`${first.text}\n`.startsWith(HOST_MESSAGE_PREFIX)) return null;
+  const text = first.text.slice(HOST_MESSAGE_PREFIX.length);
+  return text ? [{ ...first, text }, ...rest] : rest;
+}
+
+/** The message a conversation entry holds; null for the CLI's own (`isMeta`). */
+function messageOf(e: Entry): ClaudeMessage | null {
+  if (!isConversation(e)) return null;
+  if (isArrival(e)) {
+    const a = e.attachment!;
+    const host = a.isMeta === true || (a.origin?.kind !== undefined && a.origin.kind !== "human");
+    const content = (host ? hostContent(a.prompt!) : null) ?? a.prompt!;
+    return { role: "user", content, midTurn: true, ...(host ? { from: "host" as const } : {}) };
+  }
+  if (!e.message) return null;
+  const content = e.message.content ?? [];
+  if (!e.isMeta) return { role: e.type as "user" | "assistant", content };
+  const host = e.type === "user" ? hostContent(content) : null;
+  return host === null ? null : { role: "user", content: host, from: "host" };
+}
 
 function entries(file: string): Entry[] {
   return readFileSync(file, "utf8")
@@ -138,7 +175,7 @@ function chain(all: Entry[]): Entry[] {
 export function readClaudeSession(id: string, opts: ReadClaudeSessionOptions = {}): ClaudeSessionRead {
   const file = findClaudeSession(id, opts.configDir);
   if (!file) throw new Error(`no Claude session ${id} in ${claudeConfigDir(opts.configDir)}`);
-  const conv = chain(entries(file)).filter((e) => isConversation(e) && !e.isMeta && e.message);
+  const conv = chain(entries(file)).filter((e) => messageOf(e) !== null);
   let from = 0;
   let afterFound = true;
   if (opts.after) {
@@ -158,18 +195,21 @@ export function readClaudeSession(id: string, opts: ReadClaudeSessionOptions = {
   const messages: ClaudeMessage[] = [];
   let lastId: string | undefined;
   for (const e of conv.slice(from)) {
-    const role = e.type as "user" | "assistant";
-    const content = e.message!.content ?? [];
+    const m = messageOf(e)!;
+    const { role, content } = m;
     const prev = messages.at(-1);
-    if (role === "assistant" && prev?.role === "assistant" && e.message!.id && e.message!.id === lastId && Array.isArray(prev.content)) {
+    if (role === "assistant" && prev?.role === "assistant" && e.message?.id && e.message.id === lastId && Array.isArray(prev.content)) {
       prev.content.push(...(typeof content === "string" ? [{ type: "text", text: content }] : content));
     } else {
-      messages.push({ role, content: typeof content === "string" ? content : [...content] });
+      messages.push({ ...m, content: typeof content === "string" ? content : [...content] });
     }
-    lastId = role === "assistant" ? e.message!.id : undefined;
+    lastId = role === "assistant" ? e.message?.id : undefined;
   }
   return { messages, end: conv.at(-1)?.uuid ?? null, afterFound };
 }
+
+const asHost = (content: string | ClaudeBlock[]): string | ClaudeBlock[] =>
+  typeof content === "string" ? HOST_MESSAGE_PREFIX + content : [{ type: "text", text: HOST_MESSAGE_PREFIX }, ...content];
 
 /**
  * Append `messages` to session `id` (null: a new session), chained after its latest entry. Returns the
@@ -218,7 +258,9 @@ export function appendClaudeSession(id: string | null, messages: ClaudeMessage[]
               stop_sequence: null,
               usage: { input_tokens: 0, output_tokens: 0 },
             }
-          : { role: "user", content: m.content },
+          : { role: "user", content: m.from === "host" ? asHost(m.content) : m.content },
+      // As the CLI records one it was sent as `isSynthetic`.
+      ...(m.from === "host" ? { isMeta: true, origin: { kind: "unclassified" } } : {}),
     };
     parent = uuid;
     return JSON.stringify(entry);
@@ -256,5 +298,5 @@ export function forkClaudeSession(id: string, opts: ClaudeSessionPlace = {}): { 
     })
     .join("\n");
   writeFileSync(join(dirname(file), `${sessionId}.jsonl`), copied, { flag: "wx" });
-  return { sessionId, end: chain(entries(file)).filter((e) => isConversation(e) && !e.isMeta && e.message).at(-1)?.uuid ?? null };
+  return { sessionId, end: chain(entries(file)).filter((e) => messageOf(e) !== null).at(-1)?.uuid ?? null };
 }

@@ -2,6 +2,7 @@ import type { AssistantModelMessage, ModelMessage, ToolModelMessage, ToolResultP
 import type { ClaudeBlock, ClaudeMessage } from "../claude/session.ts";
 import { unansweredCalls, wireToolName } from "../openai-compat/backend.ts";
 import { isToolImages, TOOL_IMAGES_PREFIX } from "../openai-compat/compaction.ts";
+import { arrivalsMessage, headedParts } from "../openai-compat/messages.ts";
 
 /**
  * One conversation, two drivers' forms: a Claude Code session's messages (the Anthropic Messages API's
@@ -30,6 +31,10 @@ import { isToolImages, TOOL_IMAGES_PREFIX } from "../openai-compat/compaction.ts
  * IMAGES A TOOL RETURNED live inside its `tool_result` on Claude, and on the OpenAI-compatible side in one
  * user message right after the tool results (`TOOL_IMAGES_PREFIX`), each result's text naming its images in
  * their place (`toToolOutput`). Each side's convention is rebuilt from the other's, numbering included.
+ *
+ * WHO A MESSAGE IS FROM, and that it arrived mid-turn, are fields on Claude's side (`ClaudeMessage`) and the
+ * driver's header lines on the other (../openai-compat/messages.ts): written from the fields one way, and
+ * carried as the text they are the other way, after the tool results they followed.
  *
  * WHAT IS CLAUDE CODE'S OWN and is never carried: the `[Image: source: <path>]` line it writes next to an
  * image (a path on the host), a local command's echo (`<command-name>/compact</command-name>`,
@@ -152,8 +157,20 @@ export function claudeToModelMessages(messages: ClaudeMessage[], opts: ConvertOp
   const toWire = opts.wireToolName ?? defaultWireToolName;
   const out: ModelMessage[] = [];
   const callNames = new Map<string, string>();
+  // User messages in a row, held until what follows them: a host's among them puts them all under headers in
+  // one message, as the driver sends an opening of several, and so do those that arrived mid-turn.
+  let held: ClaudeMessage[] = [];
+  const flush = () => {
+    const run = held.map((m) => ({ m, author: m.from ?? ("user" as const), parts: userParts(typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content) })).filter((h) => h.parts.length);
+    held = [];
+    if (!run.length) return;
+    if (run[0]!.m.midTurn) out.push(arrivalsMessage(run));
+    else if (run.some((h) => h.author === "host")) out.push({ role: "user", content: headedParts(run) });
+    else for (const { m, parts } of run) out.push({ role: "user", content: typeof m.content === "string" ? m.content : parts });
+  };
   for (const m of messages) {
     if (m.role === "assistant") {
+      flush();
       const blocks: ClaudeBlock[] = typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content;
       const parts: Exclude<AssistantModelMessage["content"], string> = [];
       for (const b of blocks) {
@@ -169,13 +186,15 @@ export function claudeToModelMessages(messages: ClaudeMessage[], opts: ConvertOp
       if (parts.length) out.push({ role: "assistant", content: parts });
       continue;
     }
+    if (held.length && held[0]!.midTurn !== m.midTurn) flush();
     if (typeof m.content === "string") {
-      if (m.content.trim() && !ownLine(m.content)) out.push({ role: "user", content: m.content });
+      held.push(m);
       continue;
     }
     // Only results whose call is in what is converted: an orphan result is refused by every endpoint.
     const results = m.content.filter((b): b is ClaudeBlock & { tool_use_id: string } => b.type === "tool_result" && callNames.has(String(b.tool_use_id)));
     if (results.length) {
+      flush();
       const images: Array<{ type: "file"; data: string; mediaType: string }> = [];
       const content: ToolResultPart[] = results.map((r) => {
         const raw = (r as { content?: string | ClaudeBlock[] }).content;
@@ -200,9 +219,9 @@ export function claudeToModelMessages(messages: ClaudeMessage[], opts: ConvertOp
       out.push({ role: "tool", content } satisfies ToolModelMessage);
       if (images.length) out.push({ role: "user", content: [{ type: "text", text: `${TOOL_IMAGES_PREFIX} (${images.length}):` }, ...images] });
     }
-    const rest = userParts(m.content.filter((b) => b.type !== "tool_result"));
-    if (rest.length) out.push({ role: "user", content: rest });
+    held.push({ ...m, content: m.content.filter((b) => b.type !== "tool_result") });
   }
+  flush();
   return out;
 }
 

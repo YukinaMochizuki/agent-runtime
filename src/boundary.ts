@@ -1,3 +1,4 @@
+import type { TurnMessage } from "./message.ts";
 import type { ToolContent, ToolResult } from "./tool.ts";
 
 /**
@@ -11,12 +12,17 @@ import type { ToolContent, ToolResult } from "./tool.ts";
  *     long as it hangs), completed in place by `callId` when it returns, so parallel calls cannot
  *     mis-attribute; a thrown handler is recorded too, or a failed call vanishes from history;
  *   - runs the handler inside its own context (an async-local carrying the call's abort signal and id);
- *   - APPENDS to the result what arrived while the agent was working (messages to it, pictures in them),
- *     which is how a running turn hears about them at the next tool call instead of after the turn ends.
+ *   - APPENDS to the result something about the call itself, for the model to read with it;
+ *   - hands over the messages that ARRIVED while the agent was working, which is how a running turn hears
+ *     about them before it ends.
+ *
+ * Somebody's words go through `arrivals`, never `append`: what is appended is part of a tool's result, and a
+ * model rightly does not take instructions from one (message.ts).
  *
  * The ORDER is fixed here and is the point of the module: refuse → record start → run → record end →
- * append. Every hook is optional, and every recording hook is best-effort: recording must never break,
- * or delay the failure of, the call itself.
+ * append; then, once every call of the batch the model made has its result, arrivals. Every hook is
+ * optional, and every recording hook is best-effort: recording must never break, or delay the failure of,
+ * the call itself.
  */
 
 export interface ToolCall {
@@ -46,11 +52,26 @@ export interface ToolBoundary<R extends ToolResult = any> {
   /** Run the handler inside the host's per-call context. Default: just run it. */
   around?<T>(call: ToolCall, fn: () => Promise<T>): Promise<T>;
   /**
-   * What to append to the result, after the tool's own content (e.g. messages that arrived), or null: a
-   * text (one block), or blocks of text and images in order. Every driver delivers them after the tool's
-   * own result, as it delivers an image a tool returns.
+   * What to append to the result, after the tool's own content, or null: a text (one block), or blocks of
+   * text and images in order. Every driver delivers them after the tool's own result, as it delivers an
+   * image a tool returns.
    */
   append?(call: ToolCall, result: R): Promise<Appended> | Appended;
+  /**
+   * The messages that arrived while the agent worked, in order, or null. Asked ONCE per batch of calls (the
+   * calls of one model reply), after the last has its result, whatever the results were (a refused or failed
+   * call included), and only when another model request follows: not once the turn is being stopped. So what
+   * is returned here is on its way to the model, and a host may claim it as delivered (see `undelivered`).
+   * Throwing delivers nothing and does not break the turn. It must settle: a stopped turn waits for it, so that
+   * nothing it claimed is left behind. Every driver sends them outside the tool results.
+   */
+  arrivals?(): Promise<TurnMessage[] | null> | TurnMessage[] | null;
+  /**
+   * Messages `arrivals` returned (the same objects) that the conversation will NOT have after all: the turn was
+   * stopped before they reached it. A host that claimed them takes them back here, or they are lost. In the few
+   * milliseconds where a driver cannot tell, it says undelivered: a message read twice beats one never read.
+   */
+  undelivered?(messages: TurnMessage[]): void;
 }
 
 /** What `append` may return. */

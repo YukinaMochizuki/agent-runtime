@@ -1,7 +1,10 @@
 import { query, type Options, type SDKMessage, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { EFFORT_LEVELS, type EffortLevel } from "../effort.ts";
 import { LostSessionError, usageOfFailedTurn, withTurnUsage, type CompactionEvent, type ModelChoice, type TurnResultInfo, type TurnUsage } from "../adapter.ts";
-import type { Prompt, PromptPart } from "../tool.ts";
+import type { ToolBoundary } from "../boundary.ts";
+import type { TurnMessage } from "../message.ts";
+import type { Prompt } from "../tool.ts";
+import { arrivalsHook, type ArrivalsTurn, ClaudeInput, claudeOpening, claudeUserMessage } from "./input.ts";
 import { ClaudeStreamTranslator } from "./stream.ts";
 
 /**
@@ -120,6 +123,10 @@ export interface RunClaudeAgentInput {
   settings?: string | null;
   /** Text, or text and images (sent as one user message of content blocks; see `claudePrompt`). */
   prompt: Prompt;
+  /** What opens the turn instead of `prompt`, with authors (`AdapterRunInput.messages`). */
+  messages?: TurnMessage[];
+  /** For its `arrivals` and `undelivered` only: the tools pass through it by themselves (`adaptTools`). */
+  boundary?: ToolBoundary;
   systemPrompt?: string;
   /**
    * `false`: Claude Code renders `systemPrompt` fresh on every request instead of recording it in the
@@ -202,13 +209,6 @@ export function claudeQueryOptions(input: RunClaudeAgentInput): Options {
   return options;
 }
 
-/** Prompt parts as Messages API content blocks: an image as a base64 source. */
-export function claudeContentBlocks(parts: PromptPart[]): Array<Record<string, unknown>> {
-  return parts.map((p) =>
-    p.type === "text" ? { type: "text", text: p.text } : { type: "image", source: { type: "base64", media_type: p.mimeType, data: p.data } },
-  );
-}
-
 /**
  * The prompt as `query` takes it. A string goes as it always has. Parts go as ONE user message of content
  * blocks, through the SDK's streaming input (an iterable of user messages): a string prompt cannot carry an
@@ -218,11 +218,7 @@ export function claudeContentBlocks(parts: PromptPart[]): Array<Record<string, u
  */
 export function claudePrompt(prompt: Prompt): string | AsyncIterable<SDKUserMessage> {
   if (typeof prompt === "string") return prompt;
-  const message = {
-    type: "user",
-    message: { role: "user", content: claudeContentBlocks(prompt) },
-    parent_tool_use_id: null,
-  } as unknown as SDKUserMessage; // the block shapes are the Messages API's; the SDK types them from its own copy
+  const message = claudeUserMessage(prompt);
   return (async function* () {
     yield message;
   })();
@@ -333,6 +329,10 @@ export class ClaudeTurn {
   private ctxUsage: { input: number; cacheRead: number; cacheCreation: number; output: number } | null = null;
   /** Prose and tool calls, from the stream or (on Claude Code's non-streaming fallback) from the complete assistant message — see stream.ts. */
   private readonly translator: ClaudeStreamTranslator;
+  /** Results still expected from opening messages that asked the model nothing (`opts.quietResults`). */
+  private quiet: number;
+  /** Whether the model has said anything in this turn yet. */
+  private spoke = false;
 
   constructor(
     private readonly cb: ClaudeTurnCallbacks,
@@ -349,8 +349,15 @@ export class ClaudeTurn {
        * `turnCostUsd`, used only when a result does not say its own cost. A resident session passes it.
        */
       costBase?: number;
+      /**
+       * How many of the turn's opening messages were sent `shouldQuery: false` (input.ts). Claude Code
+       * reports an empty successful `result` for each before the model is asked anything; those are not the
+       * turn's, and reading one as such would end it before it began.
+       */
+      quietResults?: number;
     } = {},
   ) {
+    this.quiet = opts.quietResults ?? 0;
     this.usage = { model, costUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 };
     this.translator = new ClaudeStreamTranslator({ onToken: cb.onToken, onTool: cb.onTool, onToolDraft: cb.onToolDraft, onCompaction: cb.onCompaction });
   }
@@ -372,6 +379,7 @@ export class ClaudeTurn {
         this.cb.onRateLimit?.({ window, percent: info.utilization * 100, resetsAt: typeof info.resetsAt === "number" ? info.resetsAt * 1000 : null });
       }
     } else if (message.type === "assistant") {
+      this.spoke = true;
       // Each assistant message carries the usage of the API request that produced it; keep the latest so
       // `result` can report context occupancy (final prompt size), not the turn sum.
       const mu = (message.message as {
@@ -386,6 +394,10 @@ export class ClaudeTurn {
         };
       }
     } else if (message.type === "result") {
+      if (this.quiet > 0 && !this.spoke && message.subtype === "success" && !message.is_error) {
+        this.quiet--;
+        return;
+      }
       this.sessionId = message.session_id;
       // cost/usage live on the final result message; guard each field (beta surface).
       const m = message as {
@@ -445,13 +457,26 @@ export async function runClaudeAgent(input: RunClaudeAgentInput): Promise<RunCla
 
   // A one-shot query's SDK throws by itself on an is_error result, and that throw (its message, the usage
   // `failure` attaches) is what a failed turn has always ended with here, so the turn lets it through.
-  const turn = new ClaudeTurn(input, input.model ?? "", input.resumeSessionId, { sdkThrowsOnErrorResult: true });
+  // With an input held open (below) it does not throw, and `turn.error` fails the turn after the loop.
+  const opening = input.messages?.length ? claudeOpening(input.messages) : null;
+  const turn = new ClaudeTurn(input, input.model ?? "", input.resumeSessionId, { sdkThrowsOnErrorResult: true, quietResults: opening ? opening.length - 1 : 0 });
+  // A plain prompt with nothing to deliver mid-turn keeps the one-shot form. Otherwise the input stays open
+  // until the turn's own result, and is closed there: that is what lets the CLI exit.
+  const arriving: ArrivalsTurn | null = input.boundary?.arrivals ? { boundary: input.boundary, stopped: () => !!input.signal?.aborted } : null;
+  const live = opening || arriving ? new ClaudeInput() : null;
+  if (live) for (const m of opening ?? [claudeUserMessage(input.prompt)]) void live.push(m);
+  if (live && arriving) options.hooks = arrivalsHook(live, () => arriving);
   try {
-    for await (const message of query({ prompt: claudePrompt(input.prompt), options })) turn.handle(message);
+    for await (const message of query({ prompt: live ?? claudePrompt(input.prompt), options })) {
+      turn.handle(message);
+      if (turn.done) live?.close();
+    }
   } catch (e) {
     throw turn.failure(e);
+  } finally {
+    live?.abandon();
+    await arriving?.delivering;
   }
-  // Should an SDK ever stop throwing on one, the is_error result still fails the turn.
   if (turn.error) throw turn.error;
   return turn.result();
 }

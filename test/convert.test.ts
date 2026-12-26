@@ -65,6 +65,28 @@ describe("claudeToModelMessages", () => {
     ]);
   });
 
+  test("a host's message among the user's puts each under its author; without one, user messages stay as they were", () => {
+    const hosted: ClaudeMessage[] = [{ role: "user", content: "a report", from: "host" }, { role: "user", content: [{ type: "text", text: "look" }, img()] }];
+    expect(claudeToModelMessages(hosted)).toEqual([
+      { role: "user", content: [{ type: "text", text: "[Message NOT from the user]\na report" }, { type: "text", text: "[Message from the user]\nlook" }, { type: "file", data: PNG, mediaType: "image/png" }] },
+    ]);
+    expect(claudeToModelMessages([{ role: "user", content: "one" }, { role: "user", content: "two" }])).toEqual([{ role: "user", content: "one" }, { role: "user", content: "two" }]);
+  });
+
+  test("mid-turn messages follow the results they arrived with, tool images between, and stay outside the result on the way back", () => {
+    const out = claudeToModelMessages([
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "mcp__s__shot", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: [img()] }] },
+      { role: "user", content: "stop that", midTurn: true },
+    ]);
+    expect(out.map((m) => m.role)).toEqual(["assistant", "tool", "user", "user"]);
+    expect(out[3]).toEqual({ role: "user", content: [{ type: "text", text: "[Messages that arrived while you were working]" }, { type: "text", text: "[Message from the user]\nstop that" }] });
+    const back = modelMessagesToClaude(out).at(-1)!.content as Array<{ type: string; content?: unknown; text?: string }>;
+    expect(back.map((b) => b.type)).toEqual(["tool_result", "text", "text"]);
+    expect(JSON.stringify(back[0])).not.toContain("stop that");
+    expect(back[2]!.text).toContain("stop that");
+  });
+
   test("an error result stays an error", () => {
     const out = claudeToModelMessages([
       { role: "assistant", content: [{ type: "tool_use", id: "t", name: "mcp__web__web_fetch", input: {} }] },
