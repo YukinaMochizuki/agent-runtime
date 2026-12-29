@@ -1,8 +1,8 @@
 import type { AssistantModelMessage, ModelMessage, ToolModelMessage, ToolResultPart, UserModelMessage } from "ai";
 import type { ClaudeBlock, ClaudeMessage } from "../claude/session.ts";
 import { unansweredCalls, wireToolName } from "../openai-compat/backend.ts";
-import { isToolImages, TOOL_IMAGES_PREFIX } from "../openai-compat/compaction.ts";
-import { arrivalsMessage, headedParts } from "../openai-compat/messages.ts";
+import { isToolImages, SUMMARY_PREFIX, TOOL_IMAGES_PREFIX } from "../openai-compat/compaction.ts";
+import { ARRIVALS_PREFIX, arrivalsMessage, headedParts, HOST_HEADER, USER_HEADER } from "../openai-compat/messages.ts";
 
 /**
  * One conversation, two drivers' forms: a Claude Code session's messages (the Anthropic Messages API's
@@ -34,7 +34,9 @@ import { arrivalsMessage, headedParts } from "../openai-compat/messages.ts";
  *
  * WHO A MESSAGE IS FROM, and that it arrived mid-turn, are fields on Claude's side (`ClaudeMessage`) and the
  * driver's header lines on the other (../openai-compat/messages.ts): written from the fields one way, and
- * carried as the text they are the other way, after the tool results they followed.
+ * carried as the text they are the other way, after the tool results they followed. Text on Claude's side that
+ * opens with such a line is therefore left as it is on the way back: it is most likely the driver's own, carried
+ * there earlier, and one a user typed cannot be told from it.
  *
  * WHAT IS CLAUDE CODE'S OWN and is never carried: the `[Image: source: <path>]` line it writes next to an
  * image (a path on the host), a local command's echo (`<command-name>/compact</command-name>`,
@@ -242,6 +244,23 @@ function userParts(blocks: ClaudeBlock[]): Exclude<UserModelMessage["content"], 
 // ---------------------------------------------------------------------------------------------------------
 // ModelMessage[] → Claude
 
+/** Whether a text opens as the driver writes one: under an author's header, or as a compaction's summary. */
+const fromDriver = (text: string) => [USER_HEADER, HOST_HEADER, SUMMARY_PREFIX].some((p) => text.startsWith(p));
+
+/**
+ * A user message's parts, to be merged behind messages that have headers: what the user alone wrote has none, and
+ * would read as going on with the message before it, so it gets one. Not what arrived later in its turn, which a
+ * compaction puts after it under the driver's own headers.
+ */
+function withOwnHeader(m: UserModelMessage): Exclude<UserModelMessage["content"], string> {
+  if (typeof m.content === "string") return m.content.trim() ? headedParts([{ author: "user", parts: [{ type: "text", text: m.content }] }]) : [];
+  const parts = m.content.filter((p) => p.type !== "text" || p.text.trim());
+  if (parts[0]?.type === "text" && fromDriver(parts[0].text)) return parts;
+  const at = parts.findIndex((p) => p.type === "text" && p.text === ARRIVALS_PREFIX);
+  const own = at < 0 ? parts : parts.slice(0, at);
+  return own.length ? [...headedParts([{ author: "user", parts: own }]), ...parts.slice(own.length)] : parts;
+}
+
 /**
  * An OpenAI-compatible conversation as Claude messages, ready to be written into a session. Consecutive
  * messages of one role are merged (the Messages API alternates, its `tool_result` blocks first), a tool's
@@ -302,12 +321,10 @@ export function modelMessagesToClaude(messages: ModelMessage[], opts: ConvertOpt
       continue;
     }
     // user
-    if (typeof m.content === "string") {
-      if (m.content.trim()) push("user", [{ type: "text", text: m.content }]);
-      continue;
-    }
+    const prev = out.at(-1);
+    const parts = prev?.role === "user" && prev.content.some((b) => b.type === "text" && fromDriver(String(b.text))) ? withOwnHeader(m) : typeof m.content === "string" ? [{ type: "text" as const, text: m.content }] : m.content;
     const blocks: ClaudeBlock[] = [];
-    for (const p of m.content) {
+    for (const p of parts) {
       if (p.type === "text") {
         if (p.text.trim()) blocks.push({ type: "text", text: p.text });
       } else if (p.type === "image" || p.type === "file") {

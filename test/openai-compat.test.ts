@@ -5,10 +5,10 @@ import type { ModelMessage } from "ai";
 import { MockLanguageModelV4, convertArrayToReadableStream } from "ai/test";
 import { z } from "zod";
 import type { ToolBoundary } from "../src/boundary.ts";
-import { OpenAICompatBackend, toToolOutput, unansweredCalls, wireToolName, type ConversationStore } from "../src/openai-compat/backend.ts";
+import { OpenAICompatBackend, toToolOutput, unansweredCalls, wireToolName, type CompactionReport, type ConversationStore } from "../src/openai-compat/backend.ts";
 import type { TurnMessage } from "../src/message.ts";
 import { ARRIVALS_PREFIX, HOST_HEADER, USER_HEADER } from "../src/openai-compat/messages.ts";
-import { SUMMARY_PREFIX } from "../src/openai-compat/compaction.ts";
+import { SUMMARY_PREFIX, SUMMARY_SECTIONS } from "../src/openai-compat/compaction.ts";
 import { ok, type ToolBundle } from "../src/tool.ts";
 
 const usage = { inputTokens: { total: 120, noCache: 100, cacheRead: 20, cacheWrite: 0 }, outputTokens: { total: 7, text: 7, reasoning: undefined } };
@@ -459,6 +459,21 @@ describe("compaction in the loop", () => {
     expect(JSON.stringify(next.doStreamCalls[0]!.prompt)).toContain("omitted to save context");
   });
 
+  /** A summary as a model is asked to write one, saying `what`. */
+  const summaryOf = (what: string) => SUMMARY_SECTIONS.map(([title]) => `## ${title}\n- ${what}`).join("\n\n");
+  /** A summary model that answers its calls with `replies`, in order; an Error is thrown. */
+  const summarizing = (...replies: Array<string | Error | { cutOff: string }>): MockLanguageModelV4 => {
+    let i = 0;
+    return new MockLanguageModelV4({
+      doGenerate: async () => {
+        const reply = replies[i++] ?? new Error("one summary request too many");
+        if (reply instanceof Error) throw reply;
+        const cut = typeof reply !== "string";
+        return { content: [{ type: "text", text: cut ? reply.cutOff : reply }], finishReason: { unified: cut ? "length" : "stop", raw: undefined }, usage, warnings: [] };
+      },
+    });
+  };
+
   test("when pruning is not enough, the summary model writes the summary", async () => {
     const store = memoryStore();
     // History whose bulk is what pruning cannot shorten: long user messages.
@@ -468,9 +483,7 @@ describe("compaction in the loop", () => {
       { role: "user", content: "v".repeat(30_000) },
       { role: "assistant", content: [{ type: "text", text: "ok" }] },
     ]);
-    const summarizer = new MockLanguageModelV4({
-      doGenerate: { content: [{ type: "text", text: "what came before" }], finishReason: { unified: "stop", raw: undefined }, usage, warnings: [] },
-    });
+    const summarizer = summarizing(summaryOf("what came before"));
     const main = measuring(...steps(2, "done"));
     const b = new OpenAICompatBackend({
       provider: { name: "local", baseURL: "http://x" },
@@ -482,9 +495,101 @@ describe("compaction in the loop", () => {
     await b.continueRun({ prompt: "go on", tools: [bigTool], backendSessionId: "conv-1" }, {});
     expect(summarizer.doGenerateCalls).toHaveLength(1);
     const kept = store.all.get("conv-1")!;
-    expect(kept[0]).toEqual({ role: "user", content: `${SUMMARY_PREFIX}\n\nwhat came before` });
-    expect(JSON.stringify(kept)).not.toContain("uuuuuuuuuu");
+    expect(JSON.stringify(kept[0])).toContain(SUMMARY_PREFIX.slice(1, -1));
+    expect(JSON.stringify(kept[0])).toContain("what came before");
+    const old = JSON.stringify(kept).match(/u{100,}/g)!.join("").length;
+    expect(old).toBeLessThan(10_000); // of a 30k-character message, what the budget keeps word for word
     expect(unansweredCalls(kept)).toEqual([]);
+  });
+
+  // DeepSeek, asked for a summary, often answers with the next tool call written out as text.
+  const toolCallText = '<｜DSML｜tool_calls>\n<｜DSML｜invoke name="ws__cat">\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>';
+  /** A turn on a history whose bulk is prose, so that pruning is not enough and a summary is asked for once. */
+  const summarizedTurn = async (summarizer: MockLanguageModelV4) => {
+    const store = memoryStore();
+    await store.append("conv-1", [
+      { role: "user", content: "THE FIRST REQUEST" },
+      { role: "assistant", content: [{ type: "text", text: `PROSE ${"p".repeat(60_000)}` }, { type: "tool-call", toolCallId: "old", toolName: "ws__cat", input: {} }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "old", toolName: "ws__cat", output: { type: "text", value: `${"a".repeat(1_000)} FOUND IT` } }] },
+      { role: "assistant", content: [{ type: "text", text: "ok" }] },
+    ]);
+    const reports: CompactionReport[] = [];
+    const main = measuring(says("done"));
+    const r = await new OpenAICompatBackend({
+      provider: { name: "local", baseURL: "http://x" },
+      store,
+      defaultModel: "m1",
+      model: (id) => (id === "cheap" ? summarizer : main),
+      compaction: { contextWindow: 16_000, keepRecentSteps: 1, summaryModel: "cheap" },
+      onCompaction: (rep) => reports.push(rep),
+    }).continueRun({ prompt: "go on", tools: [bigTool], backendSessionId: "conv-1" }, {});
+    expect(r.text).toBe("done");
+    return { kept: JSON.stringify(store.all.get("conv-1")), reports, requests: summarizer.doGenerateCalls };
+  };
+
+  test("the summary is asked for over the messages before pruning, with no tools, and the request for it comes last", async () => {
+    const { requests, reports, kept } = await summarizedTurn(summarizing(summaryOf("a real one")));
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.tools ?? []).toEqual([]);
+    expect(requests[0]!.prompt.map((m) => m.role)).toEqual(["system", "user", "assistant", "tool", "user"]);
+    expect(JSON.stringify(requests[0]!.prompt)).toContain("FOUND IT"); // past what pruning leaves of an output
+    expect(JSON.stringify(requests[0]!.prompt.at(-1))).toContain("## Goal");
+    expect(reports).toMatchObject([{ summarized: true }]);
+    expect(kept).toContain("a real one");
+    expect(kept).toContain("THE FIRST REQUEST");
+    expect(kept).not.toContain("PROSE");
+  });
+
+  test("a tool call in place of the summary is refused, and the transcript is tried instead", async () => {
+    const { requests, reports, kept } = await summarizedTurn(summarizing(toolCallText, summaryOf("a real one")));
+    expect(requests).toHaveLength(2);
+    expect(requests[1]!.prompt.map((m) => m.role)).toEqual(["system", "user"]);
+    expect(JSON.stringify(requests[1]!.prompt)).toContain("FOUND IT");
+    expect(kept).toContain("a real one");
+    expect(kept).not.toContain("DSML");
+    expect(reports).toMatchObject([{ summarized: true, summaryTokens: 2 * 127 }]); // both calls were paid for
+    expect(reports[0]!.summaryError).toBeUndefined();
+  });
+
+  test("a summary the endpoint cut off is refused even when every heading made it", async () => {
+    const { kept } = await summarizedTurn(summarizing({ cutOff: summaryOf("half of one") }, summaryOf("a real one")));
+    expect(kept).toContain("a real one");
+    expect(kept).not.toContain("half of one");
+  });
+
+  test("refused answers are counted in the report even when nothing else could be compacted", async () => {
+    const store = memoryStore();
+    await store.append("conv-1", [{ role: "user", content: "q" }, { role: "assistant", content: [{ type: "text", text: "p".repeat(60_000) }] }, { role: "user", content: "r" }, { role: "assistant", content: [{ type: "text", text: "ok" }] }]);
+    const reports: CompactionReport[] = [];
+    const main = measuring(says("done"));
+    await new OpenAICompatBackend({
+      provider: { name: "local", baseURL: "http://x" },
+      store,
+      defaultModel: "m1",
+      model: (id) => (id === "cheap" ? summarizing(toolCallText) : main),
+      compaction: { contextWindow: 16_000, keepRecentSteps: 1, summaryModel: "cheap" },
+      onCompaction: (rep) => reports.push(rep),
+    }).continueRun({ prompt: "go on", tools: [], backendSessionId: "conv-1" }, {});
+    expect(store.compactions).toBe(0);
+    expect(reports).toMatchObject([{ summarized: false, summaryTokens: 2 * 127 }]);
+  });
+
+  test("an endpoint that refuses the messages is asked with the transcript", async () => {
+    const { kept, reports } = await summarizedTurn(summarizing(new Error("tool messages need tools"), summaryOf("a real one")));
+    expect(kept).toContain("a real one");
+    expect(reports).toMatchObject([{ summarized: true }]);
+  });
+
+  test("with no summary in either answer, nothing stands in for the older turns, and the report says so", async () => {
+    const { requests, reports, kept } = await summarizedTurn(summarizing(toolCallText, "I will read the file next."));
+    expect(requests).toHaveLength(2);
+    expect(kept).not.toContain("DSML");
+    expect(kept).not.toContain(SUMMARY_PREFIX.slice(1, -1));
+    expect(kept).toContain("PROSE"); // still there
+    expect(kept).toContain("omitted to save context"); // pruned
+    expect(reports).toMatchObject([{ summarized: false }]);
+    expect(reports[0]!.summaryError).toContain("did not write a summary");
+    expect(reports[0]!.summaryError).toContain("I will read the file next.");
   });
 
   test("an endpoint that reports no usage still compacts, on the estimate", async () => {
@@ -524,7 +629,7 @@ describe("compaction in the loop", () => {
     const answering = () =>
       new MockLanguageModelV4({
         doStream: { stream: convertArrayToReadableStream(says("ok")) },
-        doGenerate: { content: [{ type: "text", text: "the earlier questions" }], finishReason: { unified: "stop", raw: undefined }, usage, warnings: [] },
+        doGenerate: { content: [{ type: "text", text: summaryOf("the earlier questions") }], finishReason: { unified: "stop", raw: undefined }, usage, warnings: [] },
       });
     const run = (contextTokens?: number) =>
       compacting(store, answering(), 10_000, { compaction: { contextWindow: 10_000, keepRecentSteps: 1 } }).continueRun(

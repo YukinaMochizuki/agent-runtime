@@ -133,10 +133,14 @@ history: the messages of every request start with those of the previous one, unc
 reloads too. Compaction (`compaction` option, with a host store that implements `compact`) waits until the
 context crosses a threshold (measured by the endpoint where it reports usage, carried across turns through
 `contextTokens`), then compacts once: older tool outputs and images become short notes; if that is not
-enough, the older part becomes one summary written by the model (the request being worked on is kept word
-for word); if even that is not enough, the tool output of every step but the latest is shortened. It cuts
-only before a step, so a tool call is never separated from its result, and a summary that fails falls back
-to pruning instead of failing the turn. For providers that cache only up to a marker (Anthropic and Gemini
+enough, the older part becomes one summary written by the model; if even that is not enough, the tool output
+of every step but the latest is shortened. It cuts only before a step, so a tool call is never separated
+from its result. The request being worked on is kept word for word, and so are the earlier messages the agent
+was given, up to a budget (20k tokens, less for a small window; the user's own before the host's, the newest
+first). The summary is asked for over the older messages themselves, with fixed headings, and an answer
+without those headings is refused: a model deep in tool calls may answer with its next call instead, and a
+summary replaces the older turns for good. One refusal or failed call is retried with a plain transcript;
+after a second the history is only pruned, the turn goes on, and the report's `summaryError` says why. For providers that cache only up to a marker (Anthropic and Gemini
 models through OpenRouter, ...), `cacheBreakpoints` marks `cache_control` on the system prompt, the summary
 and the latest message (a rolling marker: it moves to the newest message on every request, as Claude Code's
 does, so each request reads the one before it from cache).

@@ -8,7 +8,7 @@ import type { TurnMessage } from "../message.ts";
 import type { Prompt, ToolBundle, ToolDef, ToolResult } from "../tool.ts";
 import { withCacheBreakpoints } from "./cache.ts";
 import { arrivalsMessage, contentParts, inParts, openingMessage } from "./messages.ts";
-import { defaultCompactor, estimateTokens, SUMMARY_INSTRUCTIONS, TOOL_IMAGES_PREFIX, type CompactionOptions } from "./compaction.ts";
+import { defaultCompactor, estimateTokens, SUMMARY_INSTRUCTIONS, summaryProblem, summaryRequests, TOOL_IMAGES_PREFIX, type CompactionOptions } from "./compaction.ts";
 
 /**
  * A driver for any OpenAI-compatible chat API, with the agent loop written HERE rather than handed to a
@@ -55,9 +55,9 @@ export interface CompactionReport {
   afterTokens: number;
   /** True when the older part was summarized by the model, not only pruned. */
   summarized: boolean;
-  /** What the summary call cost (its input + output tokens), when there was one. */
+  /** What the summary calls cost (their input + output tokens), refused answers included, when there were any. */
   summaryTokens?: number;
-  /** The summary was wanted but its call failed: the history was pruned instead. */
+  /** The summary was wanted but none could be had (a failed call, an answer that is no summary): the history was pruned instead. */
   summaryError?: string;
   /** The compactor's result was not a history an endpoint would take; nothing was changed. */
   rejected?: string;
@@ -483,30 +483,39 @@ export class OpenAICompatBackend implements BackendAdapter {
       contextWindow: c.contextWindow,
       target: c.target ?? 0.5,
       keepRecentSteps,
-      summarize: async (transcript) => {
-        try {
-          const r = await generateText({
-            model: c.summaryModel ? this.chat(c.summaryModel) : model,
-            instructions: SUMMARY_INSTRUCTIONS,
-            prompt: transcript,
-            ...(signal ? { abortSignal: signal } : {}),
-          });
-          summarized = true;
-          summaryTokens = (r.usage.inputTokens ?? 0) + (r.usage.outputTokens ?? 0);
-          return r.text;
-        } catch (e) {
-          // A stop is a stop. Anything else (the summary endpoint down, a wrong summary model, a
-          // transcript too long for a smaller one) must not fail a turn whose request would still fit:
-          // answer "" and the compactor keeps what pruning got.
-          if (signal?.aborted) throw e;
-          summaryError = e instanceof Error ? e.message : String(e);
-          return "";
+      summarize: async (older) => {
+        const problems: string[] = [];
+        for (const request of summaryRequests(older)) {
+          try {
+            const r = await generateText({
+              model: c.summaryModel ? this.chat(c.summaryModel) : model,
+              instructions: SUMMARY_INSTRUCTIONS,
+              messages: request,
+              ...(signal ? { abortSignal: signal } : {}),
+            });
+            summaryTokens += (r.usage.inputTokens ?? 0) + (r.usage.outputTokens ?? 0);
+            const problem = summaryProblem(r.text, r.finishReason);
+            if (!problem) {
+              summarized = true;
+              return r.text;
+            }
+            problems.push(problem);
+          } catch (e) {
+            // A stop is a stop. Anything else (the summary endpoint down, a wrong summary model, a
+            // transcript too long for a smaller one) must not fail a turn whose request would still fit.
+            if (signal?.aborted) throw e;
+            problems.push(e instanceof Error ? e.message : String(e));
+          }
         }
+        // No summary is better than a wrong one, which would replace the older turns for good: answer "" and
+        // the compactor keeps what pruning got.
+        summaryError = [...new Set(problems)].join("; then ");
+        return "";
       },
     });
     if (!next) {
       // Nothing changed, but a summary that failed is still news: the context stays over its threshold.
-      if (summaryError) this.opts.onCompaction?.({ beforeTokens: used, afterTokens: used, summarized: false, summaryError });
+      if (summaryError) this.opts.onCompaction?.({ beforeTokens: used, afterTokens: used, summarized: false, ...(summaryTokens ? { summaryTokens } : {}), summaryError });
       return { next: null };
     }
     // A compacted history is stored for good, so it must be one an endpoint will take: a host's compactor

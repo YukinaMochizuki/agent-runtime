@@ -16,7 +16,8 @@ import {
   readClaudeSession,
   type ClaudeMessage,
 } from "../src/convert/index.ts";
-import { TOOL_IMAGES_PREFIX } from "../src/openai-compat/compaction.ts";
+import { defaultCompactor, isSummary, KEPT_MESSAGES_PREFIX, SUMMARY_PREFIX, TOOL_IMAGES_PREFIX, turnStarts } from "../src/openai-compat/compaction.ts";
+import { ARRIVALS_PREFIX, arrivalsMessage, openingMessage } from "../src/openai-compat/messages.ts";
 import { withoutImages } from "../src/openai-compat/backend.ts";
 
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
@@ -377,6 +378,60 @@ describe("Claude session files", () => {
 
   test("appending to a session that does not exist is an error, not a new session", () => {
     expect(() => appendClaudeSession("missing", [{ role: "user", content: "x" }], { configDir: cfg() })).toThrow(/no Claude session missing/);
+  });
+});
+
+test("what the driver wrote is still recognised after a conversation went to Claude and back", () => {
+  const said = (text: string): ModelMessage => ({ role: "assistant", content: [{ type: "text", text }] });
+  const summary: ModelMessage = { role: "user", content: [{ type: "text", text: `${SUMMARY_PREFIX}\n\nS` }, { type: "text", text: KEPT_MESSAGES_PREFIX }, { type: "text", text: "[Message NOT from the user]\nold report" }] };
+  const report = openingMessage([{ author: "host", content: "a report" }], false);
+  const call: ModelMessage = { role: "assistant", content: [{ type: "tool-call", toolCallId: "1", toolName: "s__t", input: {} }] };
+  const result: ModelMessage = { role: "tool", content: [{ type: "tool-result", toolCallId: "1", toolName: "s__t", output: { type: "text", value: "r" } }] };
+  const late = arrivalsMessage([{ author: "host", parts: [{ type: "text", text: "later" }] }]);
+  const history = [summary, said("a"), report, call, result, late, said("b")];
+  const back = claudeToModelMessages(modelMessagesToClaude(history));
+  expect(back).toEqual(history);
+  expect(isSummary(back[0]!)).toBe(true);
+  expect(turnStarts(back)).toEqual([0, 2]); // the late message is still part of the turn it arrived in
+});
+
+describe("a user's message merged behind the driver's, to Claude and back", () => {
+  const text = (t: string) => ({ type: "text" as const, text: t });
+  const summary = `${SUMMARY_PREFIX}\n\nOLD`;
+  const HOST = "[Message NOT from the user]\nREPORT";
+  const MINE = "[Message from the user]\nREQUEST";
+  const said = (t: string): ModelMessage => ({ role: "assistant", content: [text(t)] });
+  const user = (content: string | ReturnType<typeof text>[]): ModelMessage => ({ role: "user", content });
+  /** What the next compaction keeps word for word of `head`, once it was carried; `later` turns follow it. */
+  const kept = async (head: ModelMessage[], later = [user("next"), said("b"), said("c")]) => {
+    const back = claudeToModelMessages(modelMessagesToClaude([...head, said("a".repeat(4_000)), ...later]));
+    const next = (await defaultCompactor({ messages: back, usedTokens: 0, contextWindow: 1_000, target: 0.5, keepRecentSteps: 1, summarize: async () => "NEW" }))!;
+    expect(JSON.stringify(next)).not.toContain("OLD");
+    return typeof next[0]!.content === "string" ? [] : (next[0]!.content as Array<{ text: string }>).slice(2).map((p) => p.text);
+  };
+
+  test.each([
+    ["after a summary", [user(summary), user("REQUEST")], [MINE]],
+    ["after a summary with kept messages", [user([text(summary), text(KEPT_MESSAGES_PREFIX), text(HOST)]), user("REQUEST")], [HOST, MINE]],
+    ["with what arrived later in its turn", [user(summary), user([text("REQUEST"), text(ARRIVALS_PREFIX), text(HOST)])], [MINE, HOST]],
+    ["after a host's message", [user([text(HOST)]), user("REQUEST")], [HOST, MINE]],
+    ["after two of the user's own behind a host's", [user([text(HOST)]), user("REQUEST"), user("REQUEST")], [HOST, MINE, MINE]],
+    ["a host's own right after a summary", [user(summary), user([text(HOST)])], [HOST]],
+    ["with nothing in it", [user(summary), user([text("  ")])], []],
+  ] as Array<[string, ModelMessage[], string[]]>)("%s", async (_what, head, want) => {
+    expect(await kept(head)).toEqual(want);
+  });
+
+  test("a cut inside that turn still replaces the old summary", async () => {
+    const step: ModelMessage[] = [
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "1", toolName: "s__t", input: {} }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "1", toolName: "s__t", output: { type: "text", value: "r" } }] },
+    ];
+    expect(await kept([user(summary), user("REQUEST")], [...step, said("b")])).toEqual([MINE]);
+  });
+
+  test("messages of the user's alone get no header", () => {
+    expect(modelMessagesToClaude([user("one"), user("two")])[0]!.content).toEqual([text("one"), text("two")]);
   });
 });
 
