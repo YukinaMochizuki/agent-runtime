@@ -142,8 +142,15 @@ without those headings is refused: a model deep in tool calls may answer with it
 summary replaces the older turns for good. One refusal or failed call is retried with a plain transcript;
 after a second the history is only pruned, the turn goes on, and the report's `summaryError` says why.
 
-A tool result over 25k tokens (a quarter of a small window; `maxToolResultTokens`) is stored as its start and
-end, with a line that tells the model to ask for less.
+What would not fit the window at all fails its turn, and every one after it, so that is prevented at any cost
+to the history. A tool result over 25k tokens (a quarter of a small window; `maxToolResultTokens`) is stored as
+its start and end, with a line that tells the model to ask for less. A history still over the window after the
+above is compacted at once, the default compactor giving up more in this order: the inputs of older calls, the
+agent's own older prose, its oldest steps (a note tells the agent, `droppedSteps` in the report the host), and
+last the results it is about to read (first, when they do not fit beside what always stays). What the user and
+the host wrote is cut only by the budget above. A summary that
+failed is asked for again only after `keepRecentSteps` more steps, and none is asked for when it would save
+little that pruning does not.
 
 For providers that cache only up to a marker (Anthropic and Gemini
 models through OpenRouter, ...), `cacheBreakpoints` marks `cache_control` on the system prompt, the summary
