@@ -5,10 +5,10 @@ import type { ModelMessage } from "ai";
 import { MockLanguageModelV4, convertArrayToReadableStream } from "ai/test";
 import { z } from "zod";
 import type { ToolBoundary } from "../src/boundary.ts";
-import { OpenAICompatBackend, toToolOutput, unansweredCalls, wireToolName, type CompactionReport, type ConversationStore } from "../src/openai-compat/backend.ts";
+import { isTooLong, OpenAICompatBackend, toToolOutput, unansweredCalls, wireToolName, type CompactionReport, type ConversationStore } from "../src/openai-compat/backend.ts";
 import type { TurnMessage } from "../src/message.ts";
 import { ARRIVALS_PREFIX, HOST_HEADER, USER_HEADER } from "../src/openai-compat/messages.ts";
-import { SUMMARY_PREFIX, SUMMARY_SECTIONS } from "../src/openai-compat/compaction.ts";
+import { estimateTokens, SUMMARY_PREFIX, SUMMARY_SECTIONS } from "../src/openai-compat/compaction.ts";
 import { ok, type ToolBundle } from "../src/tool.ts";
 
 const usage = { inputTokens: { total: 120, noCache: 100, cacheRead: 20, cacheWrite: 0 }, outputTokens: { total: 7, text: 7, reasoning: undefined } };
@@ -567,7 +567,7 @@ describe("compaction in the loop", () => {
       store,
       defaultModel: "m1",
       model: (id) => (id === "cheap" ? summarizing(toolCallText) : main),
-      compaction: { contextWindow: 16_000, keepRecentSteps: 1, summaryModel: "cheap" },
+      compaction: { contextWindow: 18_000, keepRecentSteps: 1, summaryModel: "cheap" }, // over the threshold, and it still fits
       onCompaction: (rep) => reports.push(rep),
     }).continueRun({ prompt: "go on", tools: [], backendSessionId: "conv-1" }, {});
     expect(store.compactions).toBe(0);
@@ -689,7 +689,7 @@ describe("compaction in the loop", () => {
       compaction: { contextWindow: 16_000, keepRecentSteps: 8, summaryModel: "cheap" },
     }).continueRun({ prompt: "go", tools: [bigTool], backendSessionId: "conv-1" }, {});
     expect(main.doStreamCalls).toHaveLength(5);
-    expect(summaries).toBeLessThanOrEqual(1);
+    expect(summaries).toBeLessThanOrEqual(2); // one attempt: the messages, then the transcript
   });
 
   test("a host compactor's result that an endpoint would refuse is not stored, and the turn goes on", async () => {
@@ -716,6 +716,275 @@ describe("compaction in the loop", () => {
     const last = first.doStreamCalls.at(-1)!.prompt;
     const next = second.doStreamCalls[0]!.prompt;
     expect(JSON.stringify(next.slice(0, last.length))).toBe(JSON.stringify(last));
+  });
+});
+
+describe("a context that must fit the window", () => {
+  const WINDOW = 16_000;
+  const goodSummary = SUMMARY_SECTIONS.map(([title]) => `## ${title}\n- noted`).join("\n");
+  const size = (prompt: unknown) => Math.ceil(JSON.stringify(prompt).length / 4);
+  /** A model with a window: refuses a prompt over it, as an endpoint does; else measures it and plays `script`. */
+  const bounded = (...script: LanguageModelV4StreamPart[][]) => {
+    let i = 0;
+    return new MockLanguageModelV4({
+      doStream: async ({ prompt }) => {
+        const tokens = size(prompt);
+        if (tokens > WINDOW) throw new Error(`maximum context length is ${WINDOW} tokens, you requested ${tokens}`);
+        const step = script[i++]!;
+        const wrote = size(step.map((c) => (c.type === "text-delta" ? c.delta : c.type === "tool-call" ? c.input : "")));
+        const chunks = step.map((c) => (c.type === "finish" ? { ...c, usage: { inputTokens: { total: tokens, noCache: tokens, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: wrote, text: wrote, reasoning: undefined } } } : c));
+        return { stream: convertArrayToReadableStream(chunks) };
+      },
+    });
+  };
+  const summarizer = (text: string) => new MockLanguageModelV4({ doGenerate: async () => ({ content: [{ type: "text", text }], finishReason: { unified: "stop", raw: undefined }, usage, warnings: [] }) });
+  const make = (main: MockLanguageModelV4, cheap: MockLanguageModelV4, store = memoryStore(), extra: object = {}) => {
+    const reports: CompactionReport[] = [];
+    const b = new OpenAICompatBackend({ provider: { name: "local", baseURL: "http://x" }, store, defaultModel: "m1", newId: () => "conv-1", model: (id) => (id === "cheap" ? cheap : main), compaction: { contextWindow: WINDOW, summaryModel: "cheap" }, onCompaction: (r) => reports.push(r), ...extra });
+    return { b, reports, store };
+  };
+  const prints = (text: string): ToolBundle => ({ serverName: "ws", tools: [{ name: "cat", description: "", inputSchema: {}, handler: async () => ok(text) }] });
+  const huge = `FIRST LINE ${"match line\n".repeat(295_500)} LAST LINE`; // 3.25 MB, as in the session this comes from
+
+  test("a huge result is stored cut, and says so to the model; the host can set the size, and it holds without compaction", async () => {
+    const stored = async (extra: object) => {
+      const { b, store } = make(scripted(calls("ws__cat", {}, "c1"), says("done")), summarizer(""), memoryStore(), extra);
+      await b.run({ prompt: "search", tools: [prints(huge)] }, {});
+      return (resultsFor(store, "c1") as Array<{ output: { value: string } }>)[0]!.output.value;
+    };
+    const cut = await stored({});
+    expect(cut).toStartWith("FIRST LINE");
+    expect(cut).toEndWith("LAST LINE");
+    expect(cut).toContain("a narrower query");
+    expect(cut.length).toBeWithin(15_900, 16_400); // a quarter of the window
+    expect((await stored({ compaction: false })).length).toBeWithin(99_900, 100_400);
+    expect((await stored({ maxToolResultTokens: 100 })).length).toBeLessThan(700);
+    expect((await stored({ compaction: false, maxToolResultTokens: Infinity })) === huge).toBe(true);
+  });
+
+  test("a session already stuck on one goes on, though the host's last measure knows nothing of it", async () => {
+    const store = memoryStore();
+    await store.append("conv-1", [
+      { role: "user", content: "hello" },
+      { role: "assistant", content: [{ type: "text", text: "hi" }] },
+      { role: "user", content: "search" },
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "c1", toolName: "ws__cat", input: {} }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "c1", toolName: "ws__cat", output: { type: "text", value: huge } }] },
+      { role: "user", content: "go on" },
+    ]);
+    const { b, reports } = make(bounded(says("done")), summarizer(""), store);
+    const r = await b.continueRun({ prompt: "go on", tools: [], backendSessionId: "conv-1", contextTokens: 50 }, {});
+    expect(r.text).toBe("done");
+    expect(reports).toHaveLength(1);
+    expect(JSON.stringify(store.all.get("conv-1"))).toContain("FIRST LINE");
+  });
+
+  test("a last measure is not added to a history it may already cover", async () => {
+    const store = memoryStore();
+    await store.append("conv-1", [{ role: "user", content: "a" }]);
+    for (let i = 0; i < 4; i++) await store.append("conv-1", [{ role: "assistant", content: [{ type: "tool-call", toolCallId: `c${i}`, toolName: "ws__cat", input: {} }] }, { role: "tool", content: [{ type: "tool-result", toolCallId: `c${i}`, toolName: "ws__cat", output: { type: "text", value: "x".repeat(7_000) } }] }]);
+    const { b, reports } = make(bounded(says("done")), summarizer(""), store);
+    await b.continueRun({ prompt: "b", tools: [], backendSessionId: "conv-1", contextTokens: 7_000 }, {});
+    expect(reports).toEqual([]);
+  });
+
+  test("a history of prose nobody can summarize still fits, and the report says there was no summary", async () => {
+    const store = memoryStore();
+    for (let i = 0; i < 40; i++) await store.append("conv-1", [{ role: "user", content: `ask ${i}` }, { role: "assistant", content: [{ type: "text", text: `ANSWER ${i} ${"p".repeat(3_000)}` }] }]);
+    const cheap = summarizer("I will read the file next.");
+    const { b, reports } = make(bounded(says("done")), cheap, store);
+    expect((await b.continueRun({ prompt: "go on", tools: [], backendSessionId: "conv-1" }, {})).text).toBe("done");
+    expect(reports).toMatchObject([{ summarized: false }]);
+    expect(reports[0]!.summaryError).toContain("did not write a summary");
+    expect(reports[0]!.afterTokens).toBeLessThanOrEqual(WINDOW / 2);
+    const kept = JSON.stringify(store.all.get("conv-1"));
+    expect(kept).toContain("ask 0"); // all it was asked
+    expect(kept).toContain(`ANSWER 39 ${"p".repeat(3_000)}`); // the recent answers whole
+  });
+
+  test("nor is the estimate of the whole history trusted over a measure and what a failed turn added", async () => {
+    const store = memoryStore();
+    // Chinese: estimated at a token a character, measured at less.
+    for (let i = 0; i < 14; i++) await store.append("conv-1", [{ role: "user", content: "問" }, { role: "assistant", content: [{ type: "text", text: "答".repeat(1_000) }] }]);
+    await store.append("conv-1", [{ role: "user", content: "a turn that failed" }]);
+    const { b, reports } = make(bounded(says("done")), summarizer(""), store);
+    await b.continueRun({ prompt: "b", tools: [], backendSessionId: "conv-1", contextTokens: 7_000 }, {});
+    expect(reports).toEqual([]);
+  });
+
+  /** A turn of `n` steps, each writing `prose` and calling with `input` characters; the summarizer answers in order, then with the last. */
+  const longTurn = async (n: number, o: { prose?: number; input?: number; out?: number; ask?: number; answers: string[] }) => {
+    let asked = 0;
+    const whole = new Set<string>(); // the steps a summary was asked for of with all they said
+    const cheap = new MockLanguageModelV4({
+      doGenerate: async ({ prompt }) => {
+        for (const [, step] of JSON.stringify(prompt).matchAll(new RegExp(`(STEP-\\d+) p{${o.prose ?? 0}}`, "g"))) whole.add(step!);
+        return { content: [{ type: "text", text: o.answers[Math.min(asked++, o.answers.length - 1)]! }], finishReason: { unified: "stop", raw: undefined }, usage, warnings: [] };
+      },
+    });
+    const script = Array.from({ length: n }, (_, i): LanguageModelV4StreamPart[] => [{ type: "text-start", id: "t" }, { type: "text-delta", id: "t", delta: `STEP-${i} ${"p".repeat(o.prose ?? 0)}` }, { type: "text-end", id: "t" }, ...calls("ws__cat", { body: "i".repeat(o.input ?? 0) }, `c${i}`)]);
+    const tool: ToolBundle = { serverName: "ws", tools: [{ name: "cat", description: "", inputSchema: { body: z.string() }, handler: async () => ok("o".repeat(o.out ?? 2)) }] };
+    const { b, reports, store } = make(bounded(...script, says("done")), cheap);
+    expect((await b.run({ prompt: `THE REQUEST ${"u".repeat(o.ask ?? 0)}`, tools: [tool] }, {})).text).toBe("done");
+    expect(JSON.stringify(store.all.get("conv-1"))).toContain("THE REQUEST");
+    expect(unansweredCalls(store.all.get("conv-1")!)).toEqual([]);
+    return { reports, asked, whole: whole.size, left: JSON.stringify(store.all.get("conv-1")).match(new RegExp(`STEP-\\d+ p{${o.prose ?? 0}}`, "g"))?.length ?? 0 };
+  };
+
+  test.each([3_000, 4_500, 5_500])("with good summaries, no step of %d characters is cut before it was summarized", async (prose) => {
+    const { reports, whole, left } = await longTurn(60, { prose, answers: [goodSummary] });
+    expect(whole + left).toBe(60);
+    expect(reports.every((r) => r.summarized && !r.summaryError && !r.droppedSteps)).toBe(true);
+    expect(reports.length).toBeLessThan(20);
+  });
+
+  test("a request the endpoint refuses as too long, whatever we estimated, is compacted and sent once more", async () => {
+    const run = async (refusals: number, message = `maximum context length is ${WINDOW} tokens`, size = 300) => {
+      const store = memoryStore();
+      for (let i = 0; i < 12; i++) await store.append("conv-1", [{ role: "user", content: `ask ${i}` }, { role: "assistant", content: [{ type: "text", text: "p".repeat(size) }] }]);
+      let sent = 0;
+      const model = new MockLanguageModelV4({
+        doStream: async () => {
+          if (sent++ < refusals) throw new Error(message);
+          return { stream: convertArrayToReadableStream(says("done")) };
+        },
+      });
+      const { b, reports } = make(model, summarizer(goodSummary), store);
+      const text = await b.continueRun({ prompt: "go on", tools: [], backendSessionId: "conv-1" }, {}).then((r) => r.text, (e: Error) => `failed: ${e.message}`);
+      return { text, sent, reports };
+    };
+    expect(await run(1)).toMatchObject({ text: "done", sent: 2, reports: [{ summarized: true }] });
+    expect(await run(9)).toMatchObject({ text: expect.stringContaining("maximum context length"), sent: 2 }); // once, not for ever
+    expect(await run(9, "bad key")).toMatchObject({ text: "failed: bad key", sent: 1, reports: [] });
+
+    const scriptedTurn = async (steps: Array<LanguageModelV4StreamPart[] | Error>) => {
+      let sent = 0;
+      const model = new MockLanguageModelV4({
+        doStream: async () => {
+          const s = steps[sent++]!;
+          if (s instanceof Error) throw s;
+          return { stream: convertArrayToReadableStream(s) };
+        },
+      });
+      const { b } = make(model, summarizer(goodSummary));
+      const text = await b.run({ prompt: "go", tools: [prints("x".repeat(3_000))] }, {}).then((r) => r.text, (e: Error) => `failed: ${e.message}`);
+      return { text, sent };
+    };
+    const tooLong = new Error("maximum context length exceeded");
+    // Each step has its own second chance.
+    expect(await scriptedTurn([calls("ws__cat", {}, "a"), calls("ws__cat", {}, "b"), tooLong, calls("ws__cat", {}, "c"), tooLong, says("done")])).toEqual({ text: "done", sent: 6 });
+    // Nothing can be cut: not sent again as it was. Nor once the host was handed a part of the answer.
+    expect(await scriptedTurn([tooLong, says("done")])).toEqual({ text: `failed: ${tooLong.message}`, sent: 1 });
+    expect(await scriptedTurn([calls("ws__cat", {}, "a"), calls("ws__cat", {}, "b"), [...says("half").slice(0, 2), { type: "error", error: tooLong }], says("done")])).toEqual({ text: `failed: ${tooLong.message}`, sent: 3 });
+    for (const part of [says("", "thinking").slice(0, 2), calls("ws__cat", {}, "c").slice(0, 1), calls("ws__cat", {}, "c").slice(0, 3)])
+      expect(await scriptedTurn([calls("ws__cat", {}, "a"), calls("ws__cat", {}, "b"), [...part, { type: "error", error: tooLong }], says("done")])).toEqual({ text: `failed: ${tooLong.message}`, sent: 3 });
+  });
+
+  test("isTooLong knows the ways endpoints say it, and is not taken in by a rate limit", () => {
+    for (const m of ["This model's maximum context length is 65536 tokens. However, you requested 70000 tokens", "prompt is too long: 210000 tokens > 200000 maximum", "context_length_exceeded", "The input token count (1200000) exceeds the maximum number of tokens allowed", "Input is too long for requested model", "the request exceeds the available context size"]) expect(isTooLong(new Error(m))).toBe(true);
+    expect(isTooLong(Object.assign(new Error("Bad Request"), { statusCode: 400, responseBody: '{"error":{"code":"context_length_exceeded"}}' }))).toBe(true);
+    expect(isTooLong(Object.assign(new Error("too many tokens per minute, context window"), { statusCode: 429 }))).toBe(false);
+    for (const m of ["model not found", "invalid tool call", "insufficient balance", "max_tokens must not exceed 8192", "The requested max tokens must not exceed 8192", "tool name exceeds maximum length of 64"]) expect(isTooLong(new Error(m))).toBe(false);
+    expect(isTooLong(null)).toBe(false);
+    for (const m of [
+      "This model's maximum prompt length is 131072 but the request contains 537812 tokens",
+      "Your request exceeded model token limit: 262144",
+      "Prompt exceeds max length",
+      "Range of input length should be [1, 129024]",
+      "Please reduce the length of the messages or completion",
+      "The decoder prompt (length 40000) is longer than the maximum model length of 32768",
+    ]) expect(isTooLong(Object.assign(new Error(m), { statusCode: 400 }))).toBe(true);
+    for (const m of ["Request too large for m on tokens per min (TPM): Limit 30000, Requested 40000", "Too many tokens, please wait before trying again."]) {
+      expect(isTooLong(new Error(m))).toBe(false);
+      expect(isTooLong(Object.assign(new Error(m), { statusCode: 413 }))).toBe(false);
+    }
+    // What a 400 says beside it, or a model's name, does not make it one.
+    expect(isTooLong(Object.assign(new Error("prompt is too long"), { statusCode: 400, responseBody: "...add a rate limiter, see your quota" }))).toBe(true);
+    expect(isTooLong(new Error("maximum context length is 131072 tokens (model: super-mini)"))).toBe(true);
+  });
+
+  test("a rate limit the SDK gave up retrying leaves the history as it is", async () => {
+    let sent = 0;
+    const server = Bun.serve({ port: 0, fetch: () => (sent++, Response.json({ error: { message: "Too many tokens" } }, { status: 429, headers: { "retry-after-ms": "1" } })) });
+    try {
+      const store = memoryStore();
+      for (let i = 0; i < 12; i++) await store.append("conv-1", [{ role: "user", content: `ask ${i}` }, { role: "assistant", content: [{ type: "text", text: "p".repeat(3_000) }] }]);
+      const before = structuredClone(store.all.get("conv-1")!);
+      const reports: CompactionReport[] = [];
+      const b = new OpenAICompatBackend({ provider: { name: "local", baseURL: `http://localhost:${server.port}` }, store, defaultModel: "m1", compaction: { contextWindow: WINDOW }, onCompaction: (r) => reports.push(r) });
+      await expect(b.continueRun({ prompt: "go on", tools: [], backendSessionId: "conv-1" }, {})).rejects.toThrow("Too many tokens");
+      expect({ sent, reports }).toEqual({ sent: 3, reports: [] });
+      expect(store.all.get("conv-1")!.slice(0, 24)).toEqual(before);
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test.each([[24_000, 3_000, 15], [30_000, 3_000, 15], [40_000, 2_000, 15], [50_000, 2_000, 24]])("a request of %d characters, steps of %d: a good summary is not paid for at every step", async (ask, prose, most) => {
+    const { reports, whole, left } = await longTurn(60, { ask, prose, answers: [goodSummary] });
+    expect(whole + left).toBe(60);
+    expect(reports.every((r) => r.summarized && !r.droppedSteps)).toBe(true);
+    expect(reports.length).toBeLessThan(most);
+  });
+
+  test.each([[4, 12_000, 4], [20_000, 8_000, 4], [40_000, 12_000, 10]])("a request of %d characters, tool outputs of %d: no summary is paid for where pruning does as much", async (ask, out, most) => {
+    const { reports, asked, whole, left } = await longTurn(60, { ask, out, prose: 50, answers: [goodSummary] });
+    expect(reports.length).toBeGreaterThan(5); // the outputs do fill the window again and again
+    expect(asked).toBeLessThanOrEqual(most);
+    expect(whole + left).toBe(60);
+    expect(reports.every((r) => !r.droppedSteps && !r.summaryError)).toBe(true);
+  });
+
+  test("a turn that outgrows the window soon after a compaction is compacted again at once, and goes on", async () => {
+    const { reports } = await longTurn(30, { prose: 6_000, answers: [goodSummary] });
+    expect(reports.length).toBeGreaterThan(2);
+    expect(reports.some((r) => r.summarized)).toBe(true);
+  });
+
+  test("a summary that failed is asked for again later in the turn, and none more than once in keepRecentSteps steps", async () => {
+    const { reports, asked } = await longTurn(60, { prose: 4_500, answers: ["no", "no", goodSummary] });
+    expect(reports.some((r) => r.summarized)).toBe(true);
+    expect(reports.filter((r) => r.summarized).length).toBeGreaterThan(1);
+    expect(asked).toBeLessThanOrEqual(1 + 60 / 8 + 1); // the first was asked twice over
+    expect(reports.some((r) => r.summaryError?.startsWith("not asked for again") && !r.summaryTokens)).toBe(true);
+  });
+
+  test.each([
+    ["large inputs, no summary to be had", { input: 5_500, answers: ["no"] }, 60],
+    ["large inputs, good summaries", { input: 5_500, answers: [goodSummary] }, 60],
+    ["a request that takes most of the window by itself", { ask: 40_000, input: 750, answers: ["no"] }, 100],
+  ])("compaction does not run at every step: %s", async (_what, o, n) => {
+    const { reports } = await longTurn(n, o);
+    expect(reports.length).toBeGreaterThan(0);
+    expect(reports.length).toBeLessThan(n / 4);
+  });
+
+  test("steps dropped with no summary of them are in the report, even when none was asked for", async () => {
+    const { reports } = await longTurn(40, { ask: 40_000, prose: 900, answers: ["no"] });
+    expect(reports.some((r) => (r.droppedSteps ?? 0) > 0)).toBe(true);
+    expect(reports.every((r) => !r.droppedSteps || !r.summarized)).toBe(true);
+  });
+
+  test("the last measure is not counted twice after a turn that ended with an empty answer", async () => {
+    const store = memoryStore();
+    await store.append("conv-1", [{ role: "user", content: "a" }, { role: "assistant", content: [{ type: "text", text: "b" }] }, { role: "user", content: "c" }]);
+    for (let i = 0; i < 12; i++) await store.append("conv-1", [{ role: "assistant", content: [{ type: "tool-call", toolCallId: `c${i}`, toolName: "ws__cat", input: {} }] }, { role: "tool", content: [{ type: "tool-result", toolCallId: `c${i}`, toolName: "ws__cat", output: { type: "text", value: "x".repeat(2_300) } }] }]);
+    const { b, reports } = make(bounded(says("done")), summarizer(""), store);
+    await b.continueRun({ prompt: "b", tools: [], backendSessionId: "conv-1", contextTokens: 7_800 }, {});
+    expect(reports).toEqual([]);
+  });
+
+  test("the tools' schemas count toward what a request takes", async () => {
+    const store = memoryStore();
+    for (let i = 0; i < 40; i++) await store.append("conv-1", [{ role: "user", content: "a" }, { role: "assistant", content: [{ type: "text", text: "p".repeat(3_000) }] }]);
+    const wide: ToolBundle = { serverName: "ws", tools: [{ name: "cat", description: "", inputSchema: { q: z.string().describe("d".repeat(32_000)) }, handler: async () => ok("") }] };
+    const { b, reports } = make(bounded(says("done")), summarizer(""), store);
+    await b.continueRun({ prompt: "b", tools: [wide], backendSessionId: "conv-1" }, {});
+    expect(reports).toHaveLength(1);
+    expect(reports[0]!.beforeTokens).toBeGreaterThan(15_000);
+    // They stay whatever is cut, so the messages have only what they leave of the window.
+    expect(reports[0]!.afterTokens).toBeLessThanOrEqual(14_400);
+    expect(estimateTokens(store.all.get("conv-1")!)).toBeLessThan(4_500);
   });
 });
 

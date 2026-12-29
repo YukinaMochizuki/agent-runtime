@@ -122,7 +122,8 @@ export interface AdapterContinueInput<B extends ToolBundle<any> = ToolBundle> ex
   /**
    * The context the previous turn ENDED at, in tokens, if the host recorded it (its last usage: input,
    * cached included, plus output). A driver that manages its own context starts the turn from this
-   * measurement rather than from an estimate; one that does not ignores it.
+   * measurement rather than from an estimate; one that does not ignores it. When a turn failed since, it is
+   * still the last one recorded: the driver allows for what that turn left behind.
    */
   contextTokens?: number;
 }

@@ -1,4 +1,4 @@
-import type { ModelMessage, ToolResultPart } from "ai";
+import type { ModelMessage, ToolModelMessage, ToolResultPart } from "ai";
 import { ARRIVALS_PREFIX, HOST_HEADER, plain, USER_HEADER, type Parts } from "./messages.ts";
 
 /**
@@ -11,7 +11,7 @@ import { ARRIVALS_PREFIX, HOST_HEADER, plain, USER_HEADER, type Parts } from "./
  * append-only turns again, and the compacted version is stored (`ConversationStore.compact`) so the next
  * turn starts from it instead of compacting again.
  *
- * The default compactor works in two stages, cheapest first:
+ * The default compactor works in two stages toward its target, cheapest first:
  *   1. PRUNE: in the older turns, a long tool output becomes a one-line placeholder and an image becomes a
  *      note. What was said and what was called stay; what a tool printed is usually what fills a context.
  *   2. SUMMARIZE, only if pruning was not enough: the older turns become one summary written by the model,
@@ -21,10 +21,16 @@ import { ARRIVALS_PREFIX, HOST_HEADER, plain, USER_HEADER, type Parts } from "./
  *      are gone once it replaces them.
  *
  * It keeps the last few STEPS (an assistant message and the tool results that answer it) exactly as they
- * are (unless even a summary is not enough: then their tool output is pruned too, all but the latest
+ * are (fewer when, with all else that stays, they are over the target: the others are better summarized whole
+ * than cut later; and unless even a summary is not enough: then their tool output is pruned too, all but the latest
  * step's), and only ever cuts before an assistant message or a user turn, so a tool call is never separated
  * from its result. Steps, not turns: one turn of an agent at work can hold hundreds of tool calls, and a
  * compactor that only cut between turns would have nothing to cut in exactly the session that needs it.
+ * A history that would not even FIT the window (`WINDOW_LIMIT`) fails its turn and every one after it, so for
+ * that one a third stage gives up more, in this order (`cutToFit`): the inputs of older calls, the agent's own
+ * older prose, its oldest steps whole (with a note that they are missing, and a count in the report), and last
+ * the results the agent is about to read. Those go first only when they do not fit beside what always stays.
+ *
  * When the cut falls inside a turn, that turn's opening user message is kept word for word after the
  * summary: the request being worked on is the one thing a summary must not paraphrase away.
  */
@@ -48,11 +54,15 @@ export interface CompactionInput {
   messages: ModelMessage[];
   /** The best estimate of the context those messages take, in tokens. */
   usedTokens: number;
+  /** What of `usedTokens` is not these messages (the system prompt, the tools), and so stays whatever is cut. */
+  overheadTokens?: number;
   contextWindow: number;
   target: number;
   keepRecentSteps: number;
   /** Ask the model for a summary of `messages` (whole steps, as stored). "" when no usable one could be had. */
   summarize: (messages: ModelMessage[]) => Promise<string>;
+  /** Told how many steps the new history leaves out that no summary covers, when there are any. */
+  onDropped?: (steps: number) => void;
 }
 
 /** A new history to continue from, or null to leave it as it is. */
@@ -71,6 +81,10 @@ export const KEPT_MESSAGES_PREFIX = "[Messages you were given in that part, word
 const KEEP_GIVEN_TOKENS = 20_000;
 /** ... and as a fraction of what compaction aims for, so that a small window is not filled by them. */
 const KEEP_GIVEN_FRACTION = 0.2;
+/** What a summary is taken to need, when there is no earlier one to go by, as a fraction of what compaction aims for. */
+const SUMMARY_FRACTION = 0.05;
+/** The least a summary must save to be worth asking for, as a fraction of the same: it costs a request as long as what it covers. */
+const WORTH_FRACTION = 0.1;
 
 /** Tokens an image is counted as: its base64 length would wildly overstate what a model bills for it. */
 const IMAGE_TOKENS = 1_500;
@@ -136,6 +150,12 @@ export function isSummary(m: { role: string; content?: unknown }): boolean {
   return typeof first === "string" && first.startsWith(SUMMARY_PREFIX);
 }
 
+/** How many characters are missing once `cut`, `length` characters, is taken out: when an earlier cut was made in it, what that one took, not its note. */
+function missing(cut: string, length = cut.length): number {
+  const note = /\n?\[… (\d+) characters (?:of this result were )?left out[^\n]*…\]\n?/.exec(cut);
+  return note ? length - note[0].length + Number(note[1]) : length;
+}
+
 /** `text` cut to about `max` characters: its start and its end, and between them how much is missing. */
 export function clipMiddle(text: string, max: number): string {
   if (text.length <= max) return text;
@@ -144,7 +164,7 @@ export function clipMiddle(text: string, max: number): string {
   // Never through a surrogate pair: half of one is not valid text, and some endpoints refuse the request.
   if (/[\uD800-\uDBFF]/.test(text[head - 1] ?? "")) head--;
   if (/[\uDC00-\uDFFF]/.test(text[tail] ?? "")) tail++;
-  return `${text.slice(0, head)}\n[… ${tail - head} characters left out …]\n${text.slice(tail)}`;
+  return `${text.slice(0, head)}\n[… ${missing(text.slice(head, tail))} characters left out …]\n${text.slice(tail)}`;
 }
 
 /** Where each turn starts: a user message, unless it carries a tool's images or what arrived mid-turn. */
@@ -201,6 +221,36 @@ export function prune(older: ModelMessage[]): ModelMessage[] {
   });
 }
 
+/** Past this fraction of the window a request is taken not to fit: the rest is for the answer, and for what the estimate misses. */
+export const WINDOW_LIMIT = 0.9;
+/** The most tokens of one tool result that are kept when it arrives, whatever the window. */
+const TOOL_RESULT_TOKENS = 25_000;
+/** An input or a prose text is cut to this many characters when a history does not fit. */
+const TIGHT_CHARS = 1_000;
+
+/** How large a tool result may be, in tokens, for a model with this window: a quarter of a small one. */
+export const toolResultLimit = (contextWindow = Infinity): number => Math.min(TOOL_RESULT_TOKENS, contextWindow / 4);
+
+/** A tool result's text cut to about `max` tokens: its start and its end, and between them what the agent has to know. */
+export function clipResult(text: string, max: number): string {
+  if (textTokens(text) <= max) return text;
+  const chars = [...text];
+  const cost = (ch: string) => (ch.charCodeAt(0) < 128 ? 0.25 : 1);
+  let head = 0;
+  let tail = chars.length;
+  for (let left = max * 0.7; head < tail && (left -= cost(chars[head]!)) >= 0; ) head++;
+  for (let left = max * 0.3; tail > head && (left -= cost(chars[tail - 1]!)) >= 0; ) tail--;
+  return `${chars.slice(0, head).join("")}\n[… ${missing(chars.slice(head, tail).join(""), tail - head)} characters of this result were left out here, because it is too long for your context. If you need them, ask again for less at a time: a narrower query, a filter, a range …]\n${chars.slice(tail).join("")}`;
+}
+
+/** The size in tokens of any version of a history, on the scale its measured size gives, so a rough count does not decide on its own. */
+export function sizeOf(input: Pick<CompactionInput, "messages" | "usedTokens" | "overheadTokens">): (messages: ModelMessage[]) => number {
+  const { usedTokens: used, overheadTokens = 0 } = input;
+  const fixed = used > overheadTokens ? overheadTokens : 0;
+  const scale = used > 0 ? (used - fixed) / Math.max(1, estimateTokens(input.messages)) : 1;
+  return (messages) => fixed + estimateTokens(messages) * scale;
+}
+
 /** What an image is in anything written for a summary, or kept beside one. */
 const IMAGE_NOTE = "[an earlier image, omitted to save context]";
 
@@ -208,8 +258,10 @@ const textOfOutput = (o: ToolResultPart["output"]): string => (o.type === "text"
 
 /** A call's input as it is, or, when it is longer than `max` characters, an object holding its text cut to that. */
 function shortInput(input: unknown, max: number): unknown {
-  const json = JSON.stringify(input) ?? "";
-  return json.length <= max ? input : { shortened: clipMiddle(json, max) };
+  const before = input && typeof input === "object" && Object.keys(input).length === 1 ? (input as { shortened?: unknown }).shortened : undefined;
+  const json = typeof before === "string" ? before : (JSON.stringify(input) ?? "");
+  const cut = clipMiddle(json, max);
+  return cut === json ? input : { shortened: cut };
 }
 
 /**
@@ -372,15 +424,19 @@ function underHeaders(parts: string[]): Given[] {
 
 /**
  * The messages a user message carries. One the user alone wrote has no header, and a header in ITS text is the
- * user's own typing, escaped here: a string is always such a message, and a list of parts is when it opens with none.
+ * user's own typing, escaped here: a string is always such a message, and so are a list's parts up to the first
+ * header. One after that is the driver's: a message that followed was merged in when the conversation was carried
+ * to Claude (../convert/messages.ts). (Except in a list stored before headers in it were escaped, which looks the
+ * same: a header pasted there takes the user's words for the host's, the less harmful of the two mistakes.)
  */
 function givenIn(m: ModelMessage): Given[] {
   if (m.role !== "user" || isToolImages(m)) return [];
   const { own, late } = splitOpening(m);
   const parts = partTexts(own);
   if (isArrivals(m)) return underHeaders(parts.slice(1));
-  const headed = typeof own.content !== "string" && (parts[0]?.startsWith(HOST_HEADER) || parts[0]?.startsWith(USER_HEADER));
-  return [...(headed ? underHeaders(parts) : [{ author: "user" as const, text: `${USER_HEADER}\n${plain(parts.join("\n"))}` }]), ...late];
+  const at = typeof own.content === "string" ? -1 : parts.findIndex((t) => t.startsWith(HOST_HEADER) || t.startsWith(USER_HEADER));
+  const theirs = at < 0 ? parts : parts.slice(0, at);
+  return [...(theirs.length ? [{ author: "user" as const, text: `${USER_HEADER}\n${plain(theirs.join("\n"))}` }] : []), ...(at < 0 ? [] : underHeaders(parts.slice(at))), ...late];
 }
 
 /** A message that opened a turn, without what a compaction put after it (`summarized`), and that apart. */
@@ -441,26 +497,177 @@ function summarized(older: ModelMessage[], turnOpening: ModelMessage | null, sum
 /**
  * The default: prune the older steps; if that is not enough, summarize them; if even that is not enough
  * (a few huge steps, all recent), prune the tool output of every step but the latest as a last resort.
- * A summary that cannot be had (`summarize` answered "") leaves the pruned history.
+ * A summary that cannot be had (`summarize` answered "") leaves the pruned history, and `cutToFit` sees to it
+ * that whatever is left fits the window.
  */
 export const defaultCompactor: Compactor = async (input) => {
-  const { older, recent, opening } = splitRecent(input.messages, input.keepRecentSteps);
   const goal = input.contextWindow * input.target;
-  // Scale the estimate to the measured size, so a rough count does not decide on its own.
-  const scale = input.usedTokens > 0 ? input.usedTokens / Math.max(1, estimateTokens(input.messages)) : 1;
-  const fits = (ms: ModelMessage[]) => estimateTokens(ms) * scale <= goal;
-  let next: ModelMessage[] = input.messages;
-  if (older.length) {
-    const pruned = prune(older);
-    next = [...pruned, ...recent];
-    if (!fits(next)) {
-      const summary = (await input.summarize(older)).trim();
-      if (summary) next = [...summarized(older, opening, summary, Math.min(KEEP_GIVEN_TOKENS, goal * KEEP_GIVEN_FRACTION)), ...recent];
-    }
+  const limit = input.contextWindow * WINDOW_LIMIT;
+  const size = sizeOf(input);
+  const fits = (ms: ModelMessage[]) => size(ms) <= goal;
+  const messages = fits(input.messages) ? input.messages : latestInItsShare(input.messages, size, goal, limit);
+  const { older, recent } = splitRecent(messages, input.keepRecentSteps);
+  let next: ModelMessage[] = messages;
+  if (older.length) next = [...prune(older), ...recent];
+  if (!fits(next)) {
+    // An earlier summary is updated, so the new one is taken to be as long: replacing it saves nothing.
+    const first = messages[0]!;
+    const earlier = isSummary(first) ? size([{ role: "user", content: partTexts(first)[0]! }]) - size([]) : 0;
+    const room = Math.max(goal * SUMMARY_FRACTION, earlier); // it may grow
+    // How large the history would be with a summary (the request and all else that stays included), and how large
+    // without the tool output that can still be pruned.
+    const withSummary = (keep: number) => {
+      const { older, recent, opening } = splitRecent(messages, keep);
+      const all = [...summarized(older, opening, "", givenBudget(goal)), ...recent];
+      return { whole: size(all) + (earlier || room), pruned: size(pruneAllButLastStep(all)) + room };
+    };
+    const mostWithin = (aim: number) => {
+      let keep = Math.max(1, input.keepRecentSteps);
+      while (keep > 1 && withSummary(keep).pruned > aim) keep >>= 1;
+      return keep;
+    };
+    // The target decides, unless it leaves less than half of the steps to keep: a large request does not cost them all.
+    let keep = mostWithin(goal);
+    if (keep < input.keepRecentSteps >> 1) keep = mostWithin(withRoom(withSummary(1).pruned, goal, limit));
+    const split = splitRecent(messages, keep);
+    // Where tool output fills the window, pruning it does nearly all a summary would, and a summary of the few
+    // words between would be paid for again at every compaction: they wait until there are more of them. Not when
+    // the summary alone is enough, and so saves the recent output from being pruned.
+    const pruned = size(pruneAllButLastStep(messages));
+    const { whole, pruned: least } = withSummary(keep);
+    const worth = whole <= goal || pruned > limit || pruned - least >= goal * WORTH_FRACTION;
+    const summary = split.older.length && worth ? (await input.summarize(split.older)).trim() : "";
+    if (summary) next = [...summarized(split.older, split.opening, summary, givenBudget(goal)), ...split.recent];
   }
   if (!fits(next)) next = pruneAllButLastStep(next);
+  next = cutToFit(next, input.keepRecentSteps, size, goal, limit, input.onDropped);
   return JSON.stringify(next) === JSON.stringify(input.messages) ? null : next;
 };
+
+/** How large a history may stay when the least it can be is `least`: `goal`, or half way from there to the limit when that is more, so that both what is kept and the next steps have some room. */
+const withRoom = (least: number, goal: number, limit: number): number => Math.max(goal, least + Math.max(0, limit - least) / 2);
+
+const givenBudget = (goal: number): number => Math.min(KEEP_GIVEN_TOKENS, goal * KEEP_GIVEN_FRACTION);
+
+/** Stands where steps were dropped with no summary of them. */
+export const GAP_NOTE =
+  "A part of your earlier work is missing here: it did not fit your context, and no summary covers it. " +
+  "Do not guess what was done in it. Check files and systems before you rely on it or do it again.";
+
+/**
+ * `messages`, when they are over `limit` (what the window takes), with more given up. Once it has to cut, it cuts
+ * down to `goal`, or the next step would be over again: the inputs, then the prose, then whole steps, of all but
+ * the last `keepRecentSteps`; when even that would not reach it, of all but half as many, and so on down to one.
+ * Steps are only dropped where dropping them is enough.
+ */
+function cutToFit(messages: ModelMessage[], keepRecentSteps: number, size: (messages: ModelMessage[]) => number, goal: number, limit: number, onDropped?: (steps: number) => void): ModelMessage[] {
+  if (size(messages) <= limit) return messages;
+  let next = messages;
+  for (let keep = Math.max(1, keepRecentSteps); ; keep = keep >> 1) {
+    const { older, recent } = splitRecent(next, keep);
+    const inputs = older.map((m) => tightened(m, "tool-call"));
+    const prose = inputs.map((m) => tightened(m, "text"));
+    const cut = [inputs, prose].map((o) => [...o, ...recent]).find((ms) => size(ms) <= goal);
+    if (cut) return cut;
+    const dropping = droppingOldest(prose, recent, givenBudget(goal));
+    const least = size(dropping.at(-1)!.messages());
+    if (keep > 1 && least > goal) {
+      next = [...prose, ...recent];
+      continue;
+    }
+    const aim = least <= goal ? goal : withRoom(least, goal, limit);
+    let lo = 0;
+    let hi = dropping.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (size(dropping[mid]!.messages()) <= aim) hi = mid;
+      else lo = mid + 1;
+    }
+    if (dropping[lo]!.steps) onDropped?.(dropping[lo]!.steps);
+    return returnedWithin(dropping[lo]!.messages(), (ms) => size(ms) <= limit);
+  }
+}
+
+/**
+ * `messages`, with what the latest step returned cut when it does not fit beside what always stays (the current
+ * request, an earlier summary, what the agent was given): dropping every older step would not save it. It gets
+ * half of the room there is then, or up to `goal`, and the older steps have the rest.
+ */
+function latestInItsShare(messages: ModelMessage[], size: (messages: ModelMessage[]) => number, goal: number, limit: number): ModelMessage[] {
+  const { older, recent } = splitRecent(messages, 1);
+  const least = older.length ? droppingOldest(older, recent, givenBudget(goal)).at(-1)!.messages() : messages;
+  if (size(messages) <= limit || size(least) <= limit) return messages;
+  const share = withRoom(size(returnedWithin(least, () => false)), goal, limit);
+  const cut = returnedWithin(least, (ms) => size(ms) <= share);
+  const after = messages.length - 1 - messages.findLastIndex((m) => m.role === "assistant");
+  return [...messages.slice(0, messages.length - after), ...cut.slice(cut.length - after)];
+}
+
+/** `messages` with what the latest step returned cut until `fits`: its results, all to one size, then its images, the first ones first. */
+function returnedWithin(messages: ModelMessage[], fits: (messages: ModelMessage[]) => boolean): ModelMessage[] {
+  const last = messages.findLastIndex((m) => m.role === "assistant");
+  let next = messages;
+  for (let max = TOOL_RESULT_TOKENS; !fits(next) && max >= 100; max *= 0.9) {
+    next = next.map((m, i) => (i > last && m.role === "tool" ? clippedResults(m, max) : m));
+  }
+  for (;;) {
+    const at = next.findIndex((m, i) => i > last && isToolImages(m) && (m.content as Parts).some((p) => p.type !== "text"));
+    if (at < 0 || fits(next)) return next;
+    const parts = next[at]!.content as Parts;
+    const first = parts.findIndex((p) => p.type !== "text");
+    next = next.with(at, { role: "user", content: parts.with(first, { type: "text", text: "[an image left out: too many for your context. Ask for fewer at a time to see it]" }) });
+  }
+}
+
+/** An assistant message with its calls' inputs, or what it wrote and thought, cut to `TIGHT_CHARS` each. */
+function tightened(m: ModelMessage, what: "tool-call" | "text"): ModelMessage {
+  if (m.role !== "assistant") return m;
+  if (typeof m.content === "string") return what === "text" ? { ...m, content: clipMiddle(m.content, TIGHT_CHARS) } : m;
+  return {
+    ...m,
+    content: m.content.map((p) => {
+      if (what === "tool-call") return p.type === "tool-call" ? { ...p, input: shortInput(p.input, TIGHT_CHARS) } : p;
+      return p.type === "text" || p.type === "reasoning" ? { ...p, text: clipMiddle(p.text, TIGHT_CHARS) } : p;
+    }),
+  };
+}
+
+function clippedResults(m: ToolModelMessage, max: number): ToolModelMessage {
+  return {
+    ...m,
+    content: m.content.map((p) => {
+      if (p.type !== "tool-result") return p;
+      const text = textOfOutput(p.output);
+      const cut = clipResult(text, max);
+      return cut === text ? p : { ...p, output: { type: p.output.type === "error-text" ? ("error-text" as const) : ("text" as const), value: cut } };
+    }),
+  };
+}
+
+/**
+ * `older` and `recent` with none, then more and more, of the oldest steps dropped. An earlier summary, what the
+ * agent was given (within `budget`) and the current request stay, and a note says a part is missing.
+ */
+function droppingOldest(older: ModelMessage[], recent: ModelMessage[], budget: number): Array<{ steps: number; messages: () => ModelMessage[] }> {
+  const starts = new Set(turnStarts(older));
+  const first = older[0];
+  const before = first && isSummary(first) ? partTexts(first)[0]!.slice(SUMMARY_PREFIX.length).replace(SUMMARY_CONTINUITY, "").replace(GAP_NOTE, "").trim() : "";
+  const text = before ? `${before}\n\n${GAP_NOTE}` : GAP_NOTE;
+  const out = [{ steps: 0, messages: () => [...older, ...recent] }];
+  let steps = 0;
+  let turn: number | undefined;
+  for (let cut = 1; cut <= older.length; cut++) {
+    if (starts.has(cut - 1)) turn = cut - 1;
+    if (older[cut - 1]!.role === "assistant") steps++;
+    // Between steps or turns, as in `splitRecent`: never right after the message that opens a turn.
+    const between = cut === older.length || starts.has(cut) || (older[cut]!.role === "assistant" && !starts.has(cut - 1));
+    if (!steps || !between) continue;
+    const inside = cut < older.length ? !starts.has(cut) : recent[0]?.role === "assistant";
+    const opening = inside && turn !== undefined ? older[turn]! : null;
+    out.push({ steps, messages: () => [...summarized(older.slice(0, cut), opening, text, budget), ...older.slice(cut), ...recent] });
+  }
+  return out;
+}
 
 /** Prune everything before the latest assistant message: the latest step is what the agent is acting on. */
 export function pruneAllButLastStep(messages: ModelMessage[]): ModelMessage[] {

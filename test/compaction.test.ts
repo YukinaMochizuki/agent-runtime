@@ -4,7 +4,7 @@ import { unansweredCalls } from "../src/openai-compat/backend.ts";
 import { withCacheBreakpoints } from "../src/openai-compat/cache.ts";
 import { malformedHistory } from "../src/openai-compat/backend.ts";
 import { ARRIVALS_PREFIX, arrivalsMessage, openingMessage } from "../src/openai-compat/messages.ts";
-import { clipMiddle, defaultCompactor, estimateTokens, isSummary, KEPT_MESSAGES_PREFIX, prune, pruneAllButLastStep, splitRecent, SUMMARY_PREFIX, SUMMARY_SECTIONS, summaryProblem, summaryRequests, TOOL_IMAGES_PREFIX, transcriptOf, turnStarts } from "../src/openai-compat/compaction.ts";
+import { clipMiddle, clipResult, defaultCompactor, estimateTokens, GAP_NOTE, isSummary, KEPT_MESSAGES_PREFIX, prune, pruneAllButLastStep, sizeOf, splitRecent, SUMMARY_PREFIX, SUMMARY_SECTIONS, summaryProblem, summaryRequests, TOOL_IMAGES_PREFIX, toolResultLimit, transcriptOf, turnStarts, WINDOW_LIMIT } from "../src/openai-compat/compaction.ts";
 
 const user = (text: string): ModelMessage => ({ role: "user", content: text });
 const said = (text: string): ModelMessage => ({ role: "assistant", content: [{ type: "text", text }] });
@@ -352,6 +352,298 @@ describe("what the agent was asked outlives the summary", () => {
     expect(host).toContain("characters left out");
     expect(own).toBe("[Message from the user]\nUSERS OWN");
     expect(estimateTokens(next)).toBeLessThan(12_000); // a fifth of the 50k goal, and the rest is small
+  });
+});
+
+describe("a history that does not fit the window", () => {
+  const WINDOW = 10_000;
+  const LIMIT = WINDOW * WINDOW_LIMIT;
+  const compact = async (messages: ModelMessage[], keepRecentSteps = 2, summary = "") =>
+    (await defaultCompactor({ messages, usedTokens: 0, contextWindow: WINDOW, target: 0.5, keepRecentSteps, summarize: async () => summary })) ?? messages;
+  const wrote = (id: string, chars: number): ModelMessage => ({ role: "assistant", content: [{ type: "tool-call", toolCallId: id, toolName: "s__write", input: { path: `/f${id}`, body: "i".repeat(chars) } }] });
+  const steps = (n: number, of: (i: number) => ModelMessage, from = 0) => Array.from({ length: n }, (_, i) => [of(i + from), result(String(i + from), "ok")]).flat();
+  const spoke = (i: number, chars: number): ModelMessage => ({ role: "assistant", content: [{ type: "text", text: `STEP-${i} ${"p".repeat(chars)}` }, { type: "tool-call", toolCallId: String(i), toolName: "s__t", input: {} }] });
+
+  test("fewer recent steps are kept when what the agent wrote in them is over the target; not for tool output, nor without a summary", async () => {
+    const asked: number[] = [];
+    const run = (h: ModelMessage[], summary: string) => defaultCompactor({ messages: h, usedTokens: 0, contextWindow: WINDOW, target: 0.5, keepRecentSteps: 8, summarize: async (older) => (asked.push(older.filter((m) => m.role === "assistant").length), summary) });
+    const prose = [user("go"), ...steps(9, (i) => spoke(i, 3_600))];
+    const next = (await run(prose, "NEW"))!;
+    expect(next.slice(-8)).toEqual(prose.slice(-8));
+    expect(asked).toEqual([5]);
+    const failed = await run([user("go"), ...steps(9, (i) => spoke(i, 3_300))], "");
+    expect(failed ?? "as it was").toBe("as it was");
+    asked.length = 0;
+    const output = [user("go"), ...Array.from({ length: 10 }, (_, i) => [spoke(i, i < 2 ? 2_400 : 100), result(String(i), "r".repeat(3_000))]).flat()];
+    await run(output, "NEW");
+    expect(asked).toEqual([2]);
+    // An earlier summary is not what a new one would save: only what was said since counts.
+    asked.length = 0;
+    await run([user(`${SUMMARY_PREFIX}\n${"s".repeat(4_800)}`), ...output.slice(5, 9), ...output.slice(5)], "NEW");
+    expect(asked).toEqual([]);
+    // The latest step alone is over the target: fewer of the others are kept, so that the next steps have room.
+    asked.length = 0;
+    await run([user("go"), ...steps(10, (i) => spoke(i, 1_000)), wrote("big", 24_000), result("big", "ok")], "NEW");
+    expect(asked).toEqual([7]);
+    // No sudden step from few kept to many as the request grows past what the target leaves.
+    const kept: number[] = [];
+    for (let ask = 12_000; ask <= 20_000; ask += 500) {
+      asked.length = 0;
+      await run([user("u".repeat(ask)), ...steps(20, (i) => spoke(i, 1_000))], "NEW");
+      kept.push(20 - asked[0]!);
+    }
+    expect(Math.min(...kept)).toBeGreaterThanOrEqual(4);
+  });
+
+  test("a summary is asked for when it alone saves the recent tool output from being pruned, however little else it saves", async () => {
+    let asked = 0;
+    const h = [user("go"), ...Array.from({ length: 10 }, (_, i) => [spoke(i, i < 2 ? 600 : 100), result(String(i), "r".repeat(2_000))]).flat()];
+    const next = (await defaultCompactor({ messages: h, usedTokens: 0, contextWindow: WINDOW, target: 0.5, keepRecentSteps: 8, summarize: async () => (asked++, "NEW") }))!;
+    expect(asked).toBe(1);
+    expect(next.slice(-16)).toEqual(h.slice(-16));
+  });
+
+  test.each([[200, 0], [4_000, 0], [200, 1_500]])("... and only then, taking the new summary to be as long as the earlier one (%d characters, %d tokens fixed)", async (earlier, fixed) => {
+    const seen = { asked: 0, not: 0 };
+    for (let out = 800; out < 2_400; out += 20) {
+      const older = [user(`${SUMMARY_PREFIX}\n${"s".repeat(earlier)}`), ...steps(3, (i) => spoke(i, 100)).map((m) => (m.role === "tool" ? result(String((m.content[0] as { toolCallId: string }).toolCallId), "r".repeat(out)) : m))];
+      const recent = Array.from({ length: 8 }, (_, i) => [spoke(i + 3, 100), result(String(i + 3), "r".repeat(out))]).flat();
+      const messages = [...older, ...recent];
+      if (estimateTokens([...prune(older), ...recent]) + fixed <= WINDOW / 2) continue; // pruning is enough
+      let asked = 0;
+      await defaultCompactor({ messages, usedTokens: estimateTokens(messages) + fixed, overheadTokens: fixed, contextWindow: WINDOW, target: 0.5, keepRecentSteps: 8, summarize: async () => (asked++, "NEW") });
+      const over = estimateTokens([older[0]!, ...recent]) + fixed - WINDOW / 2;
+      if (over < -100) expect({ out, asked: (seen.asked++, asked) }).toEqual({ out, asked: 1 });
+      if (over > 100) expect({ out, asked: (seen.not++, asked) }).toEqual({ out, asked: 0 });
+    }
+    expect(seen.asked).toBeGreaterThan(0);
+    expect(seen.not).toBeGreaterThan(0);
+  });
+
+  test("where the target leaves half of the steps to keep, no more are kept at the cost of their tool output", async () => {
+    let older: ModelMessage[] = [];
+    const h = [user("u".repeat(12_000)), ...Array.from({ length: 20 }, (_, i) => [spoke(i, 900), result(String(i), "r".repeat(450))]).flat()];
+    const next = (await defaultCompactor({ messages: h, usedTokens: 0, contextWindow: WINDOW, target: 0.5, keepRecentSteps: 8, summarize: async (o) => ((older = o), "NEW") }))!;
+    expect(older.filter((m) => m.role === "assistant")).toHaveLength(16);
+    expect(next.slice(-8)).toEqual(h.slice(-8));
+  });
+
+  test("one that misses the target but fits is only pruned", async () => {
+    const h = [user("go"), ...steps(6, (i) => spoke(i, 5_000))];
+    expect(estimateTokens(h)).toBeGreaterThan(WINDOW / 2);
+    expect(await compact(h)).toEqual(h);
+  });
+
+  test("the inputs of older calls go first, and alone when that is enough", async () => {
+    const h = [user("go"), said(`PROSE ${"p".repeat(1_500)}`), user("on"), ...steps(10, (i) => wrote(String(i), 4_000))];
+    const next = await compact(h);
+    expect(next).toHaveLength(h.length);
+    expect(next[1]).toEqual(h[1]!); // the prose is whole
+    expect(JSON.stringify(next[3])).toContain("/f0"); // the start of an input says what it was for
+    expect(next.slice(-4)).toEqual(h.slice(-4)); // the last two steps are as they were
+    expect(estimateTokens(next)).toBeLessThanOrEqual(WINDOW / 2);
+  });
+
+  test("then the agent's older prose, and no step is dropped when that is enough", async () => {
+    const h = [user("go"), ...steps(10, (i) => spoke(i, 4_500))];
+    const next = await compact(h);
+    expect(next).toHaveLength(h.length);
+    for (let i = 0; i < 10; i++) expect(JSON.stringify(next)).toContain(`STEP-${i} `);
+    expect(next.slice(-4)).toEqual(h.slice(-4));
+  });
+
+  test("then its oldest steps, as few as it takes, with a note; what it was asked and the current request stay", async () => {
+    const h = [user("FIRST REQUEST"), ...steps(20, (i) => spoke(i, 1_500)), user("CURRENT REQUEST"), ...steps(20, (i) => spoke(i, 1_500), 20)];
+    const next = await compact(h);
+    const text = JSON.stringify(next);
+    expect(text).toContain(GAP_NOTE);
+    expect(text).toContain("[Message from the user]\\nFIRST REQUEST");
+    expect(next[1]).toEqual(user("CURRENT REQUEST"));
+    expect(text).not.toContain("STEP-0 ");
+    expect(next.slice(-4)).toEqual(h.slice(-4));
+    expect(malformedHistory(next)).toBeNull();
+    const size = estimateTokens(next);
+    expect(size).toBeLessThanOrEqual(WINDOW / 2);
+    expect(size).toBeGreaterThan(WINDOW / 2 - 700); // not a step more than it takes
+    // Again: one note, not one per time.
+    const more = await compact([...next, ...steps(20, (i) => spoke(i, 1_500), 40)]);
+    expect(JSON.stringify(more).split(GAP_NOTE)).toHaveLength(2);
+    expect(JSON.stringify(more)).toContain("FIRST REQUEST");
+  });
+
+  test("the recent steps are given up from the oldest too, not all at once", async () => {
+    const h = [user("go"), ...steps(10, (i) => wrote(String(i), 4_000))];
+    const next = await compact(h, 8);
+    expect(next.slice(-8)).toEqual(h.slice(-8)); // eight whole do not fit the target, four do
+    expect(estimateTokens(next)).toBeLessThanOrEqual(WINDOW / 2);
+  });
+
+  test("a request and a result that each fit, but not together: the result is cut", async () => {
+    const h = [user("u".repeat(20_000)), call("1"), result("1", "x".repeat(20_000))];
+    const next = await compact(h);
+    expect(next.slice(0, 2)).toEqual(h.slice(0, 2));
+    expect(estimateTokens(next)).toBeLessThanOrEqual(LIMIT);
+  });
+
+  test("results that fit alone but not beside the request do not cost the older steps, nor are they cut to nothing", async () => {
+    const results = (n: number, chars: number): ModelMessage[] => {
+      const ids = Array.from({ length: n }, (_, i) => `r${i}`);
+      return [{ role: "assistant", content: ids.map((id) => ({ type: "tool-call" as const, toolCallId: id, toolName: "s__t", input: {} })) }, { role: "tool", content: ids.map((id) => ({ type: "tool-result" as const, toolCallId: id, toolName: "s__t", output: { type: "text" as const, value: "x".repeat(chars) } })) }];
+    };
+    const work = [user(`REQUEST ${"u".repeat(8_000)}`), ...steps(7, (i) => spoke(i, 500))];
+    const h = [...work, ...results(3, 10_000)];
+    const next = await compact(h, 8);
+    expect(next.slice(0, work.length)).toEqual(work);
+    expect(estimateTokens(next)).toBeWithin(5_500, LIMIT + 1);
+    // Most of the target is taken by what is not messages: the results still get half of what room there is.
+    const fixed = 5_000;
+    const tight = (await defaultCompactor({ messages: [user("go"), ...results(2, 10_000)], usedTokens: estimateTokens([user("go"), ...results(2, 10_000)]) + fixed, overheadTokens: fixed, contextWindow: WINDOW, target: 0.5, keepRecentSteps: 8, summarize: async () => "" }))!;
+    expect(estimateTokens(tight) + fixed).toBeWithin(6_300, 7_300);
+    for (let f = 3_500; f <= 6_000; f += 250) {
+      const all = [user("go"), ...results(2, 14_000)];
+      const cut = (await defaultCompactor({ messages: all, usedTokens: estimateTokens(all) + f, overheadTokens: f, contextWindow: WINDOW, target: 0.5, keepRecentSteps: 8, summarize: async () => "" }))!;
+      expect(estimateTokens(cut) + f).toBeGreaterThan((f + LIMIT) / 2 - 600); // little of that half is left unused
+    }
+  });
+
+  test("a long summary beside a result that only just fitted does not push it over", async () => {
+    for (let chars = 33_000; chars < 36_000; chars += 200) {
+      const next = await compact([user("go"), ...steps(9, (i) => spoke(i, 1_000)), call("big"), result("big", "x".repeat(chars))], 2, "S".repeat(2_400));
+      expect(estimateTokens(next)).toBeLessThanOrEqual(LIMIT);
+      expect(JSON.stringify(next)).toContain("SSSS");
+    }
+  });
+
+  test("when the latest step alone is over the target, no more is dropped than the window asks", async () => {
+    const h = [user("go"), ...steps(20, (i) => spoke(i, 1_500)), call("big"), result("big", "x".repeat(24_000))];
+    const next = await compact(h);
+    expect(next.at(-1)).toEqual(h.at(-1)!);
+    expect(estimateTokens(next)).toBeLessThanOrEqual(LIMIT);
+    // Half way between what is left when all is dropped and the window: not all, and room for the next steps.
+    expect(estimateTokens(next)).toBeWithin(7_000, 8_200);
+    expect(JSON.stringify(next)).toContain("STEP-19 ");
+  });
+
+  test("results that do not fit by themselves are cut before anything older is dropped for them; images too", async () => {
+    const ids = ["a", "b", "c", "d"];
+    const calls4: ModelMessage = { role: "assistant", content: ids.map((id) => ({ type: "tool-call" as const, toolCallId: id, toolName: "s__t", input: {} })) };
+    const results4 = (n: number): ModelMessage => ({ role: "tool", content: ids.map((id) => ({ type: "tool-result" as const, toolCallId: id, toolName: "s__t", output: { type: "text" as const, value: "x".repeat(n) } })) });
+    const work = [user("go"), ...steps(7, (i) => spoke(i, 1_000))];
+    let dropped = 0;
+    const run = async (h: ModelMessage[]) => (await defaultCompactor({ messages: h, usedTokens: 0, contextWindow: WINDOW, target: 0.5, keepRecentSteps: 8, summarize: async () => "", onDropped: (n) => (dropped += n) }))!;
+    const next = await run([...work, calls4, results4(10_000)]);
+    expect(next.slice(0, work.length)).toEqual(work);
+    expect(estimateTokens(next)).toBeLessThanOrEqual(LIMIT);
+    const shown: ModelMessage = { role: "user", content: [{ type: "text", text: `${TOOL_IMAGES_PREFIX} (10):` }, ...Array.from({ length: 10 }, (_, i) => ({ type: "file" as const, data: `IMG${i}`, mediaType: "image/png" }))] };
+    const seen = await run([...work, calls4, results4(10), shown]);
+    expect(seen.slice(0, work.length)).toEqual(work);
+    expect(estimateTokens(seen)).toBeLessThanOrEqual(LIMIT);
+    expect(JSON.stringify(seen.at(-1))).toContain("IMG9"); // the last ones stay
+    expect(JSON.stringify(seen.at(-1))).toContain("an image left out");
+    expect(dropped).toBe(0);
+  });
+
+  test("what is dropped is counted, and a second cut still says how much the first one took", async () => {
+    const counts: number[] = [];
+    const h = [user("go"), ...steps(40, (i) => spoke(i, 1_500))];
+    const next = (await defaultCompactor({ messages: h, usedTokens: 0, contextWindow: WINDOW, target: 0.5, keepRecentSteps: 2, summarize: async () => "", onDropped: (n) => counts.push(n) }))!;
+    expect(counts).toEqual([40 - next.filter((m) => m.role === "assistant").length]);
+    const long = clipMiddle("x".repeat(40_000), 1_000);
+    expect(clipMiddle(long, 1_000)).toBe(long);
+    expect(Number(/(\d+) characters left out/.exec(clipMiddle(long, 500))![1])).toBeGreaterThan(39_000);
+    for (let shift = 0; shift < 3; shift++) {
+      const emoji = clipMiddle(`${"x".repeat(shift)}${"😀".repeat(20_000)}`, 1_000);
+      expect(Number(/(\d+) characters left out/.exec(clipMiddle(emoji, 999))![1])).toBeGreaterThan(38_900);
+    }
+    // An input cut once stays as it is, not one inside another.
+    const once = await compact([user("go"), ...steps(7, (i) => wrote(String(i), 6_000))], 1);
+    const twice = await compact([...once, ...steps(4, (i) => wrote(String(i), 6_000), 7)], 1);
+    expect(JSON.stringify(once[1])).toContain("shortened");
+    expect(twice.slice(0, 12)).toEqual(once.slice(0, 12));
+  });
+
+  test("the note is only there when a step is really gone", async () => {
+    const asked = Array.from({ length: 3 }, (_, i) => ({ type: "text" as const, text: `[Message from the user]\nASK-${i} ${"u".repeat(4_000)}` }));
+    const head: ModelMessage = { role: "user", content: [{ type: "text", text: `${SUMMARY_PREFIX}\n\nOLD` }, { type: "text", text: KEPT_MESSAGES_PREFIX }, ...asked] };
+    const text = JSON.stringify(await compact([head, user("go"), ...steps(2, (i) => spoke(i, 100)), ...steps(2, (i) => spoke(i, 13_000), 2)]));
+    expect(text).toContain(GAP_NOTE);
+    expect(text).not.toContain("STEP-0 ");
+  });
+
+  test("an earlier summary outlives the steps after it", async () => {
+    const head: ModelMessage = user(`${SUMMARY_PREFIX}\n\nWHAT WAS DONE`);
+    const next = await compact([head, user("go"), ...steps(40, (i) => spoke(i, 1_500))]);
+    expect(isSummary(next[0]!)).toBe(true);
+    expect(JSON.stringify(next[0])).toContain("WHAT WAS DONE");
+    expect(JSON.stringify(next[0])).toContain(GAP_NOTE);
+  });
+
+  test("a result stored before there was a limit is cut before the agent's own work is", async () => {
+    const h = [user("go"), ...steps(6, (i) => spoke(i, 1_500)), call("big"), result("big", `HEAD ${"x".repeat(3_000_000)} TAIL`)];
+    const next = await compact(h, 8);
+    expect(next.slice(0, -1)).toEqual(h.slice(0, -1));
+    expect(JSON.stringify(next.at(-1))).toMatch(/HEAD .*characters of this result were left out here.* TAIL/);
+    expect(estimateTokens(next)).toBeLessThanOrEqual(LIMIT);
+  });
+
+  test("the latest step's results are cut last, all to the same size, short ones whole", async () => {
+    const ids = ["a", "b", "c", "d", "e", "f"];
+    const h: ModelMessage[] = [user("go"), { role: "assistant", content: ids.map((id) => ({ type: "tool-call" as const, toolCallId: id, toolName: "s__t", input: {} })) }, { role: "tool", content: [...ids.slice(1).map((id) => ({ type: "tool-result" as const, toolCallId: id, toolName: "s__t", output: { type: "error-text" as const, value: id.repeat(90_000) } })), { type: "tool-result", toolCallId: "a", toolName: "s__t", output: { type: "text", value: "SHORT" } }] }];
+    const next = await compact(h);
+    expect(estimateTokens(next)).toBeLessThanOrEqual(LIMIT);
+    const outputs = (next[2]!.content as Array<{ output: { type: string; value: string } }>).map((p) => p.output);
+    expect(outputs.at(-1)!.value).toBe("SHORT");
+    expect(new Set(outputs.slice(0, 5).map((o) => o.value.length)).size).toBe(1);
+    expect(outputs[0]!.type).toBe("error-text");
+    // Cut more than once on the way: one note, counting all that is missing.
+    const [note, left] = /\n\[… (\d+) characters of this result[^\n]*\n/.exec(outputs[0]!.value)!;
+    expect(outputs[0]!.value.split("characters of this result")).toHaveLength(2);
+    expect(Math.abs(outputs[0]!.value.length - note.length + Number(left) - 90_000)).toBeLessThan(300);
+  });
+
+  test("what is not messages counts, and does not shrink with them", async () => {
+    const h = [user("go"), ...steps(10, (i) => spoke(i, 2_000))];
+    const next = (await defaultCompactor({ messages: h, usedTokens: estimateTokens(h) + 4_000, overheadTokens: 4_000, contextWindow: WINDOW, target: 0.5, keepRecentSteps: 2, summarize: async () => "" }))!;
+    expect(estimateTokens(next) + 4_000).toBeLessThanOrEqual(LIMIT);
+    expect(sizeOf({ messages: h, usedTokens: 9_000, overheadTokens: 4_000 })([])).toBe(4_000);
+  });
+
+  test("whatever the history, what comes out fits and is one an endpoint takes", async () => {
+    let seed = 7;
+    const rnd = (n: number) => (seed = (seed * 48_271) % 2_147_483_647) % n;
+    const long = () => [10, 300, 4_000, 60_000][rnd(4)]!;
+    for (let round = 0; round < 300; round++) {
+      const h: ModelMessage[] = [rnd(3) ? user("ASKED") : user(`${SUMMARY_PREFIX}\n\nOLD`)];
+      for (let i = 0; i < 2 + rnd(30); i++) {
+        const id = `${round}-${i}`;
+        const kind = rnd(6);
+        if (kind === 0) h.push(user("ASKED"));
+        else if (kind === 1) h.push(said("p".repeat(long())));
+        else {
+          h.push({ role: "assistant", content: [{ type: "reasoning", text: "r".repeat(long()) }, { type: "tool-call", toolCallId: id, toolName: "s__t", input: { a: "i".repeat(rnd(2) ? 5 : 6_000) } }] }, result(id, "字o".repeat(long() / 2)));
+          if (kind === 2) h.push(arrivalsMessage([{ author: "host", parts: [{ type: "text", text: "REPORT" }] }]));
+        }
+      }
+      // The latest thing the agent wrote itself is never cut: keep it to what a model writes in one answer.
+      const last = h.findLast((m) => m.role === "assistant");
+      if (last && estimateTokens([last]) > 3_000) continue;
+      const next = await compact(h, 1 + rnd(8), rnd(2) ? "NEW" : "");
+      expect(malformedHistory(next)).toBeNull();
+      expect(estimateTokens(next)).toBeLessThanOrEqual(LIMIT);
+    }
+  });
+
+  test("clipResult keeps both ends within the size, in any script, and leaves what fits alone", () => {
+    for (const unit of ["word ", "漢字", "😀"]) {
+      const cut = clipResult(`START${unit.repeat(20_000)}END`, 1_000);
+      expect(cut).toStartWith("START");
+      expect(cut).toEndWith("END");
+      expect(cut.isWellFormed()).toBe(true);
+      expect(estimateTokens([user(cut)])).toBeLessThan(1_100);
+      expect(estimateTokens([user(cut)])).toBeGreaterThan(950);
+    }
+    expect(clipResult("x".repeat(4_000), 1_000)).toBe("x".repeat(4_000));
+    expect([toolResultLimit(), toolResultLimit(1_000_000), toolResultLimit(16_000)]).toEqual([25_000, 25_000, 4_000]);
   });
 });
 

@@ -8,7 +8,7 @@ import type { TurnMessage } from "../message.ts";
 import type { Prompt, ToolBundle, ToolDef, ToolResult } from "../tool.ts";
 import { withCacheBreakpoints } from "./cache.ts";
 import { arrivalsMessage, contentParts, inParts, openingMessage } from "./messages.ts";
-import { defaultCompactor, estimateTokens, SUMMARY_INSTRUCTIONS, summaryProblem, summaryRequests, TOOL_IMAGES_PREFIX, type CompactionOptions } from "./compaction.ts";
+import { clipResult, defaultCompactor, estimateTokens, sizeOf, SUMMARY_INSTRUCTIONS, summaryProblem, summaryRequests, TOOL_IMAGES_PREFIX, toolResultLimit, WINDOW_LIMIT, type CompactionOptions } from "./compaction.ts";
 
 /**
  * A driver for any OpenAI-compatible chat API, with the agent loop written HERE rather than handed to a
@@ -53,11 +53,13 @@ export interface CompactionReport {
   /** Estimated context before and after, in tokens. */
   beforeTokens: number;
   afterTokens: number;
-  /** True when the older part was summarized by the model, not only pruned. */
+  /** True when the older part was summarized by the model; false when it was only cut. */
   summarized: boolean;
+  /** Steps that were removed and that no summary covers, when the history did not fit the window otherwise. */
+  droppedSteps?: number;
   /** What the summary calls cost (their input + output tokens), refused answers included, when there were any. */
   summaryTokens?: number;
-  /** The summary was wanted but none could be had (a failed call, an answer that is no summary): the history was pruned instead. */
+  /** The summary was wanted but none could be had (a failed call, an answer that is no summary, one that failed a few steps ago): the history was only cut. */
   summaryError?: string;
   /** The compactor's result was not a history an endpoint would take; nothing was changed. */
   rejected?: string;
@@ -131,6 +133,12 @@ export interface OpenAICompatBackendOptions {
    * compacted, as before. Needs the store's `compact`.
    */
   compaction?: CompactionOptions | false;
+  /**
+   * The most a tool's result may take, in tokens (estimated). A longer one is stored and sent as its start and its
+   * end, with a line between them that tells the model so. Default: 25,000, or a quarter of
+   * `compaction.contextWindow` when that is less.
+   */
+  maxToolResultTokens?: number;
   /** Told after each compaction, e.g. to note it in a transcript. */
   onCompaction?: (report: CompactionReport) => void;
   /** Test seam: the model for an id (default: the provider's chat model). */
@@ -235,6 +243,30 @@ export function unansweredCalls(history: ModelMessage[]): Array<{ toolCallId: st
   return out;
 }
 
+/** Whether an endpoint refused a request because it is longer than the model's context. There is no code for it that they share, only the words. */
+export function isTooLong(e: unknown): boolean {
+  // Once the SDK has given up retrying, what the endpoint said is inside its own error.
+  const { statusCode, message, responseBody } = ((e as { lastError?: unknown } | null)?.lastError ?? e ?? {}) as { statusCode?: number; message?: string; responseBody?: string };
+  if (statusCode !== undefined && ![400, 413, 422].includes(statusCode)) return false;
+  const maybeRate = statusCode === undefined || statusCode === 413; // some endpoints answer a rate limit with 413
+  const said = `${message ?? ""} ${responseBody ?? ""}`;
+  if (maybeRate && /\brate.?limit|\bper[ _-]?(min|minute|hour|day)\b|please wait|\bquota\b/i.test(said)) return false; // it counts tokens too, but a shorter history is no answer to it
+  return TOO_LONG.some((how) => how.test(said));
+}
+
+const TOO_LONG = [
+  /context[ _-]?(length|window|size|limit)|maximum context/i,
+  /(prompt|input|request)( \w+)? (is |are )?too (long|large)|too many (input |prompt )?tokens/i,
+  /(?<!\bmax )\b(token count|tokens?) .{0,40}exceed/i, // not `max_tokens`, which is about the answer
+  /(prompt|input|request|messages) exceed\w* .{0,20}(token limit|max(imum)? length)/i,
+  /maximum (prompt|input|model|sequence) length|range of input length|reduce the length of the (messages|prompt|input)/i,
+];
+
+/** How many messages of `history` lead up to the last answer that ended a turn (one that calls no tool), itself included. */
+function lastAnswer(history: ModelMessage[]): number {
+  return 1 + history.findLastIndex((m) => m.role === "assistant" && (typeof m.content === "string" || !m.content.some((p) => p.type === "tool-call")));
+}
+
 export class OpenAICompatBackend implements BackendAdapter {
   readonly id: string = "openai-compat";
   private readonly chat: (modelId: string) => LanguageModel;
@@ -296,19 +328,29 @@ export class OpenAICompatBackend implements BackendAdapter {
     const maxSteps = this.opts.maxSteps ?? DEFAULT_MAX_STEPS;
     // What the last request measured: its whole prompt plus its output, and how many messages that was.
     // The estimate before the next call starts from it, so a rough count only covers what was added since.
-    // At a turn's start that is what the host says the previous turn ended at (`contextTokens`): the history
-    // loaded is exactly what that request measured, so the first check of the turn does not rest on the
-    // rough estimate alone, which is all a one-step chat turn would ever get.
+    // At a turn's start that is what the host says the previous turn ended at (`contextTokens`), so the first
+    // check of the turn does not rest on the rough estimate alone, which is all a one-step chat turn would ever
+    // get. What a failed turn left since (a result too large for the window, say) is not in it, so a history that
+    // does not end in an answer may be larger: by what follows the last one, and no more than the estimate of all
+    // of it says, since the turn may also have ended well with an empty answer, or have compacted before it failed.
     const carried = (input as Partial<AdapterContinueInput>).contextTokens;
-    let measured: { tokens: number; messages: number } | null = carried && carried > 0 ? { tokens: carried, messages: history.length } : null;
     // The fixed part of every request, which the history estimate does not see.
-    const overhead = estimateTokens([{ role: "user", content: (input.systemPrompt ?? "") + JSON.stringify(Object.values(tools).map((t) => t.description)) }]);
-    let compactedAt = -1; // the history length right after this turn's last compaction ATTEMPT
+    const overhead = estimateTokens([{ role: "user", content: (input.systemPrompt ?? "") + JSON.stringify([...defs.values()].map(({ def }) => [def.description, z.toJSONSchema(z.object(def.inputSchema), { io: "input", unrepresentable: "any" })])) }]);
+    const since = estimateTokens(history.slice(lastAnswer(history)));
+    let measured: { tokens: number; messages: number } | null =
+      carried && carried > 0 ? { tokens: Math.min(carried + since, Math.max(carried, overhead + estimateTokens(history))), messages: history.length } : null;
+    const resultLimit = this.opts.maxToolResultTokens ?? toolResultLimit(this.opts.compaction ? this.opts.compaction.contextWindow : undefined);
+    // The step of this turn's last compaction ATTEMPT, and of the last one that asked for a summary in vain.
+    const last = { attempt: -Infinity, failed: -Infinity };
+    let refused: unknown = null; // how the endpoint refused this step's request as too long, while it is being sent again
     for (let step = 0; ; step++) {
       signal?.throwIfAborted();
       if (step >= maxSteps) throw new Error(`stopped after ${maxSteps} model calls in one turn without a final answer`);
-      const used = measured ? measured.tokens + estimateTokens(messages.slice(measured.messages)) : overhead + estimateTokens(messages);
-      const attempt = await this.compactIfNeeded(id, messages, used, model, compactedAt, signal, opts.onCompaction);
+      let used = measured ? measured.tokens + estimateTokens(messages.slice(measured.messages)) : overhead + estimateTokens(messages);
+      // The endpoint counts more than we did: at least the window.
+      if (refused && this.opts.compaction) used = Math.max(used, this.opts.compaction.contextWindow);
+      const attempt = await this.compactIfNeeded(id, messages, used, overhead, model, { attempt: step - last.attempt, failed: step - last.failed }, signal, opts.onCompaction);
+      if (refused && !attempt?.next) throw refused; // nothing to send that it has not refused already
       if (attempt) {
         // An attempt that changed nothing (nothing to cut, a summary that failed, a result refused) counts
         // too: trying again at the very next step would only pay for the same summary again.
@@ -316,7 +358,8 @@ export class OpenAICompatBackend implements BackendAdapter {
           messages.splice(0, messages.length, ...attempt.next);
           measured = null;
         }
-        compactedAt = messages.length;
+        last.attempt = step;
+        if (attempt.failed) last.failed = step;
       }
       const result = streamText({
         model,
@@ -331,8 +374,10 @@ export class OpenAICompatBackend implements BackendAdapter {
         ...(effort ? { providerOptions: { [this.opts.provider.name]: { reasoningEffort: effort } } } : {}),
       });
       let stepText = "";
+      let begun = false; // the host was handed some of this answer
       let failed: unknown = null;
       for await (const part of result.stream) {
+        begun ||= ["text-delta", "reasoning-delta", "tool-input-start", "tool-call"].includes(part.type);
         switch (part.type) {
           case "text-delta":
             stepText += part.text;
@@ -355,7 +400,17 @@ export class OpenAICompatBackend implements BackendAdapter {
             break;
         }
       }
-      if (failed) throw failed instanceof Error ? failed : new Error(String(failed));
+      if (failed) {
+        // An estimate can be wrong, and a history the endpoint refuses would be refused again on every continue:
+        // compact it and send the step once more. Not when the host was handed a part of the answer: it would get both.
+        if (!refused && !begun && this.opts.compaction && this.opts.store.compact && !signal?.aborted && isTooLong(failed)) {
+          refused = failed;
+          step--;
+          continue;
+        }
+        throw failed instanceof Error ? failed : new Error(String(failed));
+      }
+      refused = null;
       const finalStep = await result.finalStep;
       const u = finalStep.usage;
       // The LAST call's usage is the context's size now; per-turn sums of every call would read as a
@@ -419,6 +474,7 @@ export class OpenAICompatBackend implements BackendAdapter {
         }
         const { output, images: shown } = toToolOutput(res, this.opts.vision);
         images.push(...shown);
+        if ("value" in output && typeof output.value === "string") output.value = clipResult(output.value, resultLimit);
         results.push({ type: "tool-result", toolCallId: call.toolCallId, toolName: call.toolName, output });
       }
       if (results.length) await keep([{ role: "tool", content: results }]);
@@ -457,34 +513,43 @@ export class OpenAICompatBackend implements BackendAdapter {
    *
    * Not again in the same turn until the agent has taken enough new steps to be worth it: a history the
    * compactor cannot get under the threshold (a huge current step) would otherwise be compacted, and pay for
-   * a summary, before every single call.
+   * a summary, before every single call. Unless it would not fit the window at all: that request would fail, so
+   * it is compacted now, but without asking again for a summary that has just failed.
    */
   private async compactIfNeeded(
     id: string,
     messages: ModelMessage[],
     used: number,
+    overhead: number,
     model: LanguageModel,
-    compactedAt: number,
+    /** Steps since the last attempt of this turn, and since the last one that asked for a summary in vain. */
+    since: { attempt: number; failed: number },
     signal: AbortSignal | undefined,
     onCompaction?: (event: CompactionEvent) => void,
-  ): Promise<{ next: ModelMessage[] | null } | null> {
+  ): Promise<{ next: ModelMessage[] | null; failed: boolean } | null> {
     const c = this.opts.compaction;
     if (!c || !this.opts.store.compact) return null;
     const threshold = c.threshold ?? 0.75;
     const keepRecentSteps = c.keepRecentSteps ?? 8;
     if (used <= c.contextWindow * threshold) return null;
-    if (compactedAt >= 0 && messages.slice(compactedAt).filter((m) => m.role === "assistant").length < keepRecentSteps) return null;
+    if (since.attempt < keepRecentSteps && used <= c.contextWindow * WINDOW_LIMIT) return null;
     let summarized = false;
     let summaryError: string | undefined;
     let summaryTokens = 0;
+    let droppedSteps = 0;
+    let failed = false;
+    const input = { messages, usedTokens: used, overheadTokens: overhead };
     const next = await (c.compactor ?? defaultCompactor)({
-      messages,
-      usedTokens: used,
+      ...input,
       contextWindow: c.contextWindow,
       target: c.target ?? 0.5,
       keepRecentSteps,
       summarize: async (older) => {
         const problems: string[] = [];
+        if (since.failed < keepRecentSteps) {
+          summaryError = "not asked for again so soon after it failed";
+          return "";
+        }
         for (const request of summaryRequests(older)) {
           try {
             const r = await generateText({
@@ -509,36 +574,38 @@ export class OpenAICompatBackend implements BackendAdapter {
         }
         // No summary is better than a wrong one, which would replace the older turns for good: answer "" and
         // the compactor keeps what pruning got.
+        failed = true;
         summaryError = [...new Set(problems)].join("; then ");
         return "";
       },
+      onDropped: (steps) => (droppedSteps = steps),
     });
     if (!next) {
       // Nothing changed, but a summary that failed is still news: the context stays over its threshold.
       if (summaryError) this.opts.onCompaction?.({ beforeTokens: used, afterTokens: used, summarized: false, ...(summaryTokens ? { summaryTokens } : {}), summaryError });
-      return { next: null };
+      return { next: null, failed };
     }
     // A compacted history is stored for good, so it must be one an endpoint will take: a host's compactor
     // is checked as strictly as the default (which never trips this).
     const problem = malformedHistory(next);
     if (problem) {
       this.opts.onCompaction?.({ beforeTokens: used, afterTokens: used, summarized: false, rejected: problem });
-      return { next: null };
+      return { next: null, failed };
     }
     await this.opts.store.compact(id, next);
-    const scale = used / Math.max(1, estimateTokens(messages));
-    const afterTokens = Math.round(estimateTokens(next) * scale);
+    const afterTokens = Math.round(sizeOf(input)(next));
     this.opts.onCompaction?.({
       beforeTokens: used,
       afterTokens,
       summarized,
+      ...(droppedSteps ? { droppedSteps } : {}),
       ...(summaryTokens ? { summaryTokens } : {}),
       ...(summaryError ? { summaryError } : {}),
     });
     // The host-facing report, the same shape the Claude driver gives (adapter.ts `CompactionEvent`). Only
     // a compaction that happened: one that failed or was refused left the conversation as it was.
     onCompaction?.({ trigger: "auto", tokensBefore: used, tokensAfter: afterTokens, summarized });
-    return { next };
+    return { next, failed };
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
