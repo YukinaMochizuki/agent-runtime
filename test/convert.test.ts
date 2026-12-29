@@ -416,6 +416,7 @@ describe("a user's message merged behind the driver's, to Claude and back", () =
     ["with what arrived later in its turn", [user(summary), user([text("REQUEST"), text(ARRIVALS_PREFIX), text(HOST)])], [MINE, HOST]],
     ["after a host's message", [user([text(HOST)]), user("REQUEST")], [HOST, MINE]],
     ["after two of the user's own behind a host's", [user([text(HOST)]), user("REQUEST"), user("REQUEST")], [HOST, MINE, MINE]],
+    ["before a host's message", [user("REQUEST"), user([text(HOST)])], [MINE, HOST]],
     ["a host's own right after a summary", [user(summary), user([text(HOST)])], [HOST]],
     ["with nothing in it", [user(summary), user([text("  ")])], []],
   ] as Array<[string, ModelMessage[], string[]]>)("%s", async (_what, head, want) => {

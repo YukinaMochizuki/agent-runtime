@@ -372,15 +372,19 @@ function underHeaders(parts: string[]): Given[] {
 
 /**
  * The messages a user message carries. One the user alone wrote has no header, and a header in ITS text is the
- * user's own typing, escaped here: a string is always such a message, and a list of parts is when it opens with none.
+ * user's own typing, escaped here: a string is always such a message, and so are a list's parts up to the first
+ * header. One after that is the driver's: a message that followed was merged in when the conversation was carried
+ * to Claude (../convert/messages.ts). (Except in a list stored before headers in it were escaped, which looks the
+ * same: a header pasted there takes the user's words for the host's, the less harmful of the two mistakes.)
  */
 function givenIn(m: ModelMessage): Given[] {
   if (m.role !== "user" || isToolImages(m)) return [];
   const { own, late } = splitOpening(m);
   const parts = partTexts(own);
   if (isArrivals(m)) return underHeaders(parts.slice(1));
-  const headed = typeof own.content !== "string" && (parts[0]?.startsWith(HOST_HEADER) || parts[0]?.startsWith(USER_HEADER));
-  return [...(headed ? underHeaders(parts) : [{ author: "user" as const, text: `${USER_HEADER}\n${plain(parts.join("\n"))}` }]), ...late];
+  const at = typeof own.content === "string" ? -1 : parts.findIndex((t) => t.startsWith(HOST_HEADER) || t.startsWith(USER_HEADER));
+  const theirs = at < 0 ? parts : parts.slice(0, at);
+  return [...(theirs.length ? [{ author: "user" as const, text: `${USER_HEADER}\n${plain(theirs.join("\n"))}` }] : []), ...(at < 0 ? [] : underHeaders(parts.slice(at))), ...late];
 }
 
 /** A message that opened a turn, without what a compaction put after it (`summarized`), and that apart. */
