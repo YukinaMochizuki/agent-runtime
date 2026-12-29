@@ -140,7 +140,12 @@ was given, up to a budget (20k tokens, less for a small window; the user's own b
 first). The summary is asked for over the older messages themselves, with fixed headings, and an answer
 without those headings is refused: a model deep in tool calls may answer with its next call instead, and a
 summary replaces the older turns for good. One refusal or failed call is retried with a plain transcript;
-after a second the history is only pruned, the turn goes on, and the report's `summaryError` says why. For providers that cache only up to a marker (Anthropic and Gemini
+after a second the history is only pruned, the turn goes on, and the report's `summaryError` says why.
+
+A tool result over 25k tokens (a quarter of a small window; `maxToolResultTokens`) is stored as its start and
+end, with a line that tells the model to ask for less.
+
+For providers that cache only up to a marker (Anthropic and Gemini
 models through OpenRouter, ...), `cacheBreakpoints` marks `cache_control` on the system prompt, the summary
 and the latest message (a rolling marker: it moves to the newest message on every request, as Claude Code's
 does, so each request reads the one before it from cache).

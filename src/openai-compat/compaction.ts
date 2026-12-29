@@ -136,6 +136,12 @@ export function isSummary(m: { role: string; content?: unknown }): boolean {
   return typeof first === "string" && first.startsWith(SUMMARY_PREFIX);
 }
 
+/** How many characters are missing once `cut`, `length` characters, is taken out: when an earlier cut was made in it, what that one took, not its note. */
+function missing(cut: string, length = cut.length): number {
+  const note = /\n?\[… (\d+) characters (?:of this result were )?left out[^\n]*…\]\n?/.exec(cut);
+  return note ? length - note[0].length + Number(note[1]) : length;
+}
+
 /** `text` cut to about `max` characters: its start and its end, and between them how much is missing. */
 export function clipMiddle(text: string, max: number): string {
   if (text.length <= max) return text;
@@ -199,6 +205,24 @@ export function prune(older: ModelMessage[]): ModelMessage[] {
     }
     return m;
   });
+}
+
+/** The most tokens of one tool result that are kept when it arrives, whatever the window. */
+const TOOL_RESULT_TOKENS = 25_000;
+
+/** How large a tool result may be, in tokens, for a model with this window: a quarter of a small one. */
+export const toolResultLimit = (contextWindow = Infinity): number => Math.min(TOOL_RESULT_TOKENS, contextWindow / 4);
+
+/** A tool result's text cut to about `max` tokens: its start and its end, and between them what the agent has to know. */
+export function clipResult(text: string, max: number): string {
+  if (textTokens(text) <= max) return text;
+  const chars = [...text];
+  const cost = (ch: string) => (ch.charCodeAt(0) < 128 ? 0.25 : 1);
+  let head = 0;
+  let tail = chars.length;
+  for (let left = max * 0.7; head < tail && (left -= cost(chars[head]!)) >= 0; ) head++;
+  for (let left = max * 0.3; tail > head && (left -= cost(chars[tail - 1]!)) >= 0; ) tail--;
+  return `${chars.slice(0, head).join("")}\n[… ${missing(chars.slice(head, tail).join(""), tail - head)} characters of this result were left out here, because it is too long for your context. If you need them, ask again for less at a time: a narrower query, a filter, a range …]\n${chars.slice(tail).join("")}`;
 }
 
 /** What an image is in anything written for a summary, or kept beside one. */

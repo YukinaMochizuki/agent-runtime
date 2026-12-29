@@ -4,7 +4,7 @@ import { unansweredCalls } from "../src/openai-compat/backend.ts";
 import { withCacheBreakpoints } from "../src/openai-compat/cache.ts";
 import { malformedHistory } from "../src/openai-compat/backend.ts";
 import { ARRIVALS_PREFIX, arrivalsMessage, openingMessage } from "../src/openai-compat/messages.ts";
-import { clipMiddle, defaultCompactor, estimateTokens, isSummary, KEPT_MESSAGES_PREFIX, prune, pruneAllButLastStep, splitRecent, SUMMARY_PREFIX, SUMMARY_SECTIONS, summaryProblem, summaryRequests, TOOL_IMAGES_PREFIX, transcriptOf, turnStarts } from "../src/openai-compat/compaction.ts";
+import { clipMiddle, clipResult, defaultCompactor, estimateTokens, isSummary, KEPT_MESSAGES_PREFIX, prune, pruneAllButLastStep, splitRecent, SUMMARY_PREFIX, SUMMARY_SECTIONS, summaryProblem, summaryRequests, TOOL_IMAGES_PREFIX, toolResultLimit, transcriptOf, turnStarts } from "../src/openai-compat/compaction.ts";
 
 const user = (text: string): ModelMessage => ({ role: "user", content: text });
 const said = (text: string): ModelMessage => ({ role: "assistant", content: [{ type: "text", text }] });
@@ -352,6 +352,21 @@ describe("what the agent was asked outlives the summary", () => {
     expect(host).toContain("characters left out");
     expect(own).toBe("[Message from the user]\nUSERS OWN");
     expect(estimateTokens(next)).toBeLessThan(12_000); // a fifth of the 50k goal, and the rest is small
+  });
+});
+
+describe("a history that does not fit the window", () => {
+  test("clipResult keeps both ends within the size, in any script, and leaves what fits alone", () => {
+    for (const unit of ["word ", "漢字", "😀"]) {
+      const cut = clipResult(`START${unit.repeat(20_000)}END`, 1_000);
+      expect(cut).toStartWith("START");
+      expect(cut).toEndWith("END");
+      expect(cut.isWellFormed()).toBe(true);
+      expect(estimateTokens([user(cut)])).toBeLessThan(1_100);
+      expect(estimateTokens([user(cut)])).toBeGreaterThan(950);
+    }
+    expect(clipResult("x".repeat(4_000), 1_000)).toBe("x".repeat(4_000));
+    expect([toolResultLimit(), toolResultLimit(1_000_000), toolResultLimit(16_000)]).toEqual([25_000, 25_000, 4_000]);
   });
 });
 

@@ -719,6 +719,34 @@ describe("compaction in the loop", () => {
   });
 });
 
+describe("a context that must fit the window", () => {
+  const WINDOW = 16_000;
+  const summarizer = (text: string) => new MockLanguageModelV4({ doGenerate: async () => ({ content: [{ type: "text", text }], finishReason: { unified: "stop", raw: undefined }, usage, warnings: [] }) });
+  const make = (main: MockLanguageModelV4, cheap: MockLanguageModelV4, store = memoryStore(), extra: object = {}) => {
+    const reports: CompactionReport[] = [];
+    const b = new OpenAICompatBackend({ provider: { name: "local", baseURL: "http://x" }, store, defaultModel: "m1", newId: () => "conv-1", model: (id) => (id === "cheap" ? cheap : main), compaction: { contextWindow: WINDOW, summaryModel: "cheap" }, onCompaction: (r) => reports.push(r), ...extra });
+    return { b, reports, store };
+  };
+  const prints = (text: string): ToolBundle => ({ serverName: "ws", tools: [{ name: "cat", description: "", inputSchema: {}, handler: async () => ok(text) }] });
+  const huge = `FIRST LINE ${"match line\n".repeat(295_500)} LAST LINE`; // 3.25 MB, as in the session this comes from
+
+  test("a huge result is stored cut, and says so to the model; the host can set the size, and it holds without compaction", async () => {
+    const stored = async (extra: object) => {
+      const { b, store } = make(scripted(calls("ws__cat", {}, "c1"), says("done")), summarizer(""), memoryStore(), extra);
+      await b.run({ prompt: "search", tools: [prints(huge)] }, {});
+      return (resultsFor(store, "c1") as Array<{ output: { value: string } }>)[0]!.output.value;
+    };
+    const cut = await stored({});
+    expect(cut).toStartWith("FIRST LINE");
+    expect(cut).toEndWith("LAST LINE");
+    expect(cut).toContain("a narrower query");
+    expect(cut.length).toBeWithin(15_900, 16_400); // a quarter of the window
+    expect((await stored({ compaction: false })).length).toBeWithin(99_900, 100_400);
+    expect((await stored({ maxToolResultTokens: 100 })).length).toBeLessThan(700);
+    expect((await stored({ compaction: false, maxToolResultTokens: Infinity })) === huge).toBe(true);
+  });
+});
+
 describe("tool results as the model sees them", () => {
   test("text and errors are text; an image is named in the text and handed back only for a model that sees", () => {
     expect(toToolOutput(ok("hi"))).toEqual({ output: { type: "text", value: "hi" }, images: [] });

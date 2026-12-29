@@ -8,7 +8,7 @@ import type { TurnMessage } from "../message.ts";
 import type { Prompt, ToolBundle, ToolDef, ToolResult } from "../tool.ts";
 import { withCacheBreakpoints } from "./cache.ts";
 import { arrivalsMessage, contentParts, inParts, openingMessage } from "./messages.ts";
-import { defaultCompactor, estimateTokens, SUMMARY_INSTRUCTIONS, summaryProblem, summaryRequests, TOOL_IMAGES_PREFIX, type CompactionOptions } from "./compaction.ts";
+import { clipResult, defaultCompactor, estimateTokens, SUMMARY_INSTRUCTIONS, summaryProblem, summaryRequests, TOOL_IMAGES_PREFIX, toolResultLimit, type CompactionOptions } from "./compaction.ts";
 
 /**
  * A driver for any OpenAI-compatible chat API, with the agent loop written HERE rather than handed to a
@@ -131,6 +131,12 @@ export interface OpenAICompatBackendOptions {
    * compacted, as before. Needs the store's `compact`.
    */
   compaction?: CompactionOptions | false;
+  /**
+   * The most a tool's result may take, in tokens (estimated). A longer one is stored and sent as its start and its
+   * end, with a line between them that tells the model so. Default: 25,000, or a quarter of
+   * `compaction.contextWindow` when that is less.
+   */
+  maxToolResultTokens?: number;
   /** Told after each compaction, e.g. to note it in a transcript. */
   onCompaction?: (report: CompactionReport) => void;
   /** Test seam: the model for an id (default: the provider's chat model). */
@@ -303,6 +309,7 @@ export class OpenAICompatBackend implements BackendAdapter {
     let measured: { tokens: number; messages: number } | null = carried && carried > 0 ? { tokens: carried, messages: history.length } : null;
     // The fixed part of every request, which the history estimate does not see.
     const overhead = estimateTokens([{ role: "user", content: (input.systemPrompt ?? "") + JSON.stringify(Object.values(tools).map((t) => t.description)) }]);
+    const resultLimit = this.opts.maxToolResultTokens ?? toolResultLimit(this.opts.compaction ? this.opts.compaction.contextWindow : undefined);
     let compactedAt = -1; // the history length right after this turn's last compaction ATTEMPT
     for (let step = 0; ; step++) {
       signal?.throwIfAborted();
@@ -419,6 +426,7 @@ export class OpenAICompatBackend implements BackendAdapter {
         }
         const { output, images: shown } = toToolOutput(res, this.opts.vision);
         images.push(...shown);
+        if ("value" in output && typeof output.value === "string") output.value = clipResult(output.value, resultLimit);
         results.push({ type: "tool-result", toolCallId: call.toolCallId, toolName: call.toolName, output });
       }
       if (results.length) await keep([{ role: "tool", content: results }]);
