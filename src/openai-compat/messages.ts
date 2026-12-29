@@ -21,13 +21,18 @@ export const HOST_HEADER = "[Message NOT from the user]";
 
 export type Parts = Exclude<UserModelMessage["content"], string>;
 
-const plain = (text: string): string => text.replace(/^(\s*)\[(?=Messages? (?:from the user|NOT from the user|that arrived while you were working)\])/gim, "$1[\\");
+/** `text` with every line that reads as one of the driver's own (these headers, and those of compaction.ts) written so that it does not. */
+export const plain = (text: string): string =>
+  text.replace(/^(\s*)\[(?=Messages? (?:from the user|NOT from the user|that arrived while you were working)\]|Images returned by the tool calls above\]|Summary of the earlier conversation, written to save context\.)/gim, "$1[\\");
 
-/** A prompt's parts as content parts; without `vision`, a note where an image was. */
+/**
+ * A prompt's parts as content parts; without `vision`, a note where an image was. Their text is escaped even when
+ * no header goes above it: a stored list of parts that opens with a header is read as the driver's (compaction.ts).
+ */
 export function contentParts(prompt: Prompt, vision: boolean): Parts {
   return promptParts(prompt).map((p) =>
     p.type === "text"
-      ? { type: "text" as const, text: p.text }
+      ? { type: "text" as const, text: plain(p.text) }
       : vision
         ? { type: "file" as const, data: p.data, mediaType: p.mimeType }
         : { type: "text" as const, text: `[an image (${p.mimeType}) was attached; this model does not take images, so it was not sent]` },

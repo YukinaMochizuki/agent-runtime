@@ -1,4 +1,4 @@
-import { SUMMARY_PREFIX } from "./compaction.ts";
+import { isSummary } from "./compaction.ts";
 
 /**
  * Prompt-cache breakpoints for the providers that need them marked.
@@ -38,7 +38,7 @@ export function withCacheBreakpoints(body: Record<string, unknown>): Record<stri
   const at = new Set<number>();
   const system = messages.findIndex((m) => m.role === "system");
   if (system >= 0) at.add(system);
-  const summary = messages.findIndex((m) => m.role === "user" && typeof m.content === "string" && m.content.startsWith(SUMMARY_PREFIX));
+  const summary = messages.findIndex(isSummary);
   if (summary >= 0) at.add(summary);
   at.add(messages.length - 1);
   return { ...body, messages: messages.map((m, i) => (at.has(i) ? mark(m) : m)) };

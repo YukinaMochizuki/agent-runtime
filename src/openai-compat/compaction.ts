@@ -1,5 +1,5 @@
 import type { ModelMessage, ToolResultPart } from "ai";
-import { ARRIVALS_PREFIX } from "./messages.ts";
+import { ARRIVALS_PREFIX, HOST_HEADER, plain, USER_HEADER, type Parts } from "./messages.ts";
 
 /**
  * Keeping a conversation inside the model's context window, without throwing away the prompt cache.
@@ -15,7 +15,10 @@ import { ARRIVALS_PREFIX } from "./messages.ts";
  *   1. PRUNE: in the older turns, a long tool output becomes a one-line placeholder and an image becomes a
  *      note. What was said and what was called stay; what a tool printed is usually what fills a context.
  *   2. SUMMARIZE, only if pruning was not enough: the older turns become one summary written by the model,
- *      followed by the recent turns as they were.
+ *      with what the agent was asked in them kept word for word (up to a budget), followed by the recent
+ *      turns as they were. The summary is written from the messages BEFORE pruning, or it could only repeat
+ *      what the pruned history already says; and it is checked (`summaryProblem`), because the older turns
+ *      are gone once it replaces them.
  *
  * It keeps the last few STEPS (an assistant message and the tool results that answer it) exactly as they
  * are (unless even a summary is not enough: then their tool output is pruned too, all but the latest
@@ -48,8 +51,8 @@ export interface CompactionInput {
   contextWindow: number;
   target: number;
   keepRecentSteps: number;
-  /** Ask the model for a summary of a plain-text transcript. */
-  summarize: (transcript: string) => Promise<string>;
+  /** Ask the model for a summary of `messages` (whole steps, as stored). "" when no usable one could be had. */
+  summarize: (messages: ModelMessage[]) => Promise<string>;
 }
 
 /** A new history to continue from, or null to leave it as it is. */
@@ -58,10 +61,23 @@ export type Compactor = (input: CompactionInput) => Promise<ModelMessage[] | nul
 /** The opening of the message a summary is carried in: how it is recognised later (a cache breakpoint, a re-summary). */
 export const SUMMARY_PREFIX = "[Summary of the earlier conversation, written to save context. The recent turns follow it unchanged.]";
 
+/** Says whose work the summary describes: an agent told of "another" agent's work may redo or undo its own. */
+const SUMMARY_CONTINUITY = "It describes your own work earlier in this same conversation; files and systems already reflect that work.";
+
+/** The part of the summary message after which each message the agent was given follows, one part each. */
+export const KEPT_MESSAGES_PREFIX = "[Messages you were given in that part, word for word, oldest first; where they were too long, some are cut or left out. The summary above already takes them into account.]";
+
+/** The most that is kept word for word of the messages the agent was given, in tokens, ... */
+const KEEP_GIVEN_TOKENS = 20_000;
+/** ... and as a fraction of what compaction aims for, so that a small window is not filled by them. */
+const KEEP_GIVEN_FRACTION = 0.2;
+
 /** Tokens an image is counted as: its base64 length would wildly overstate what a model bills for it. */
 const IMAGE_TOKENS = 1_500;
 /** A tool output longer than this (in characters) is pruned in the older turns. */
 const PRUNE_OVER_CHARS = 400;
+/** A tool output, or a text in a call's input, is cut to this many characters for whoever writes the summary. */
+const SUMMARY_INPUT_CHARS = 2_000;
 
 /**
  * A rough token count of a text: about four ASCII characters a token, and about one token for every other
@@ -113,6 +129,24 @@ export function isArrivals(m: ModelMessage): boolean {
   return first?.type === "text" && first.text === ARRIVALS_PREFIX;
 }
 
+/** Whether `m` is the message a compaction left in place of the older turns. */
+export function isSummary(m: { role: string; content?: unknown }): boolean {
+  if (m.role !== "user") return false;
+  const first = Array.isArray(m.content) ? (m.content[0] as { text?: unknown } | undefined)?.text : m.content;
+  return typeof first === "string" && first.startsWith(SUMMARY_PREFIX);
+}
+
+/** `text` cut to about `max` characters: its start and its end, and between them how much is missing. */
+export function clipMiddle(text: string, max: number): string {
+  if (text.length <= max) return text;
+  let head = Math.ceil(max * 0.7);
+  let tail = text.length - (max - head);
+  // Never through a surrogate pair: half of one is not valid text, and some endpoints refuse the request.
+  if (/[\uD800-\uDBFF]/.test(text[head - 1] ?? "")) head--;
+  if (/[\uDC00-\uDFFF]/.test(text[tail] ?? "")) tail++;
+  return `${text.slice(0, head)}\n[… ${tail - head} characters left out …]\n${text.slice(tail)}`;
+}
+
 /** Where each turn starts: a user message, unless it carries a tool's images or what arrived mid-turn. */
 export function turnStarts(messages: ModelMessage[]): number[] {
   const starts: number[] = [];
@@ -160,17 +194,53 @@ export function prune(older: ModelMessage[]): ModelMessage[] {
     if (m.role === "user" && typeof m.content !== "string") {
       return {
         ...m,
-        content: m.content.map((p) => (p.type === "file" || p.type === "image" ? { type: "text" as const, text: "[an earlier image, omitted to save context]" } : p)),
+        content: m.content.map((p) => (p.type === "file" || p.type === "image" ? { type: "text" as const, text: IMAGE_NOTE } : p)),
       };
     }
     return m;
   });
 }
 
-/** The older turns as a plain-text transcript, for the summary: no tool schemas, no wire format to get right. */
-export function transcriptOf(messages: ModelMessage[], maxResultChars = 2_000): string {
+/** What an image is in anything written for a summary, or kept beside one. */
+const IMAGE_NOTE = "[an earlier image, omitted to save context]";
+
+const textOfOutput = (o: ToolResultPart["output"]): string => (o.type === "text" || o.type === "error-text" ? o.value : JSON.stringify("value" in o ? o.value : o));
+
+/** A call's input as it is, or, when it is longer than `max` characters, an object holding its text cut to that. */
+function shortInput(input: unknown, max: number): unknown {
+  const json = JSON.stringify(input) ?? "";
+  return json.length <= max ? input : { shortened: clipMiddle(json, max) };
+}
+
+/**
+ * The older turns as the messages a summary is asked about: the same messages, with long tool outputs, inputs
+ * and reasoning cut in the middle, and images as notes. Reasoning is cut, not dropped: some endpoints refuse an
+ * assistant message that made tool calls without it.
+ */
+function shortened(messages: ModelMessage[], max = SUMMARY_INPUT_CHARS): ModelMessage[] {
+  return messages.map((m): ModelMessage => {
+    if (m.role === "tool") {
+      return {
+        ...m,
+        content: m.content.map((p) => (p.type === "tool-result" ? { ...p, output: { type: p.output.type === "error-text" ? ("error-text" as const) : ("text" as const), value: clipMiddle(textOfOutput(p.output), max) } } : p)),
+      };
+    }
+    if (m.role === "assistant" && typeof m.content !== "string") {
+      return { ...m, content: m.content.map((p) => (p.type === "tool-call" ? { ...p, input: shortInput(p.input, max) } : p.type === "reasoning" ? { ...p, text: clipMiddle(p.text, max) } : p)) };
+    }
+    if (m.role === "user" && typeof m.content !== "string") {
+      return { ...m, content: m.content.map((p) => (p.type === "text" ? p : { type: "text" as const, text: IMAGE_NOTE })) };
+    }
+    return m;
+  });
+}
+
+/**
+ * The older turns as a plain-text transcript, for the summary: no tool schemas, no wire format to get right.
+ * A call is told in words, not written as one: a transcript full of calls invites the model to write the next.
+ */
+export function transcriptOf(messages: ModelMessage[], max = SUMMARY_INPUT_CHARS): string {
   const lines: string[] = [];
-  const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}… [${s.length - n} more characters]` : s);
   for (const m of messages) {
     if (typeof m.content === "string") {
       lines.push(`${m.role.toUpperCase()}: ${m.content}`);
@@ -179,23 +249,194 @@ export function transcriptOf(messages: ModelMessage[], maxResultChars = 2_000): 
     for (const p of m.content as Array<Record<string, unknown>>) {
       if (p.type === "text") lines.push(`${m.role.toUpperCase()}: ${p.text as string}`);
       else if (p.type === "reasoning") continue;
-      else if (p.type === "tool-call") lines.push(`ASSISTANT called ${p.toolName as string}(${clip(JSON.stringify(p.input), 500)})`);
+      else if (p.type === "tool-call") lines.push(`ASSISTANT used the tool ${p.toolName as string}, with the input ${clipMiddle(JSON.stringify(p.input) ?? "", max)}`);
       else if (p.type === "tool-result") {
-        const out = p.output as { type: string; value?: unknown };
-        const text = typeof out.value === "string" ? out.value : JSON.stringify(out.value ?? out);
-        lines.push(`TOOL ${p.toolName as string}${out.type === "error-text" ? " (error)" : ""}: ${clip(text, maxResultChars)}`);
+        const out = p.output as ToolResultPart["output"];
+        lines.push(`TOOL ${p.toolName as string}${out.type === "error-text" ? " (error)" : ""}: ${clipMiddle(textOfOutput(out), max)}`);
       } else if (p.type === "file" || p.type === "image") lines.push(`${m.role.toUpperCase()}: [an image]`);
     }
   }
   return lines.join("\n");
 }
 
-/** The instruction the summary is written to. */
+/**
+ * The headings a summary is written under, in order. They are also how a summary is told from anything else
+ * a model answers with (`summaryProblem`), so a change here changes both.
+ */
+export const SUMMARY_SECTIONS = [
+  ["Goal", "what the user wants, in full"],
+  ["Decisions and constraints", "what was decided, by whom and why; what must or must not be done"],
+  ["Done", "what you did, and its result"],
+  ["Files and references", "paths, ids, commands and values needed to go on, and why each matters"],
+  ["Failed or ruled out", "what was tried and did not work, with the exact error"],
+  ["Open", "what is unfinished, unanswered or unverified"],
+  ["Next step", "what you were about to do"],
+] as const;
+
+/** The system prompt of a summary request. */
 export const SUMMARY_INSTRUCTIONS =
-  "You are compacting the earlier part of a long working conversation between a user and an AI agent so the agent can keep going in a smaller context. " +
-  "Write a summary the agent will read INSTEAD of that part. Keep: what the user wants and every decision they made; facts established (names, paths, ids, values, commands that worked or failed and why); " +
-  "what the agent did and its results; what is still open. Drop chit-chat and anything superseded. Be concrete and complete; use short sections or bullet lists. " +
-  "If the transcript starts with an earlier summary, fold it in.";
+  "You write the summary that lets an AI agent go on with a long working conversation after its earlier part is removed from its context. " +
+  "You do not take part in the conversation and you have no tools.";
+
+/** What ends every summary request. Last on purpose: a request that ends on the conversation gets its next step, not its summary. */
+const SUMMARY_REQUEST = [
+  "The part of the conversation to summarize ends here. Do not go on with it: do not take the next step, do not answer it, and do not call a tool or write anything in the form of a tool call (to mention such markup, put it in backticks).",
+  "",
+  "Reply with the summary only, as plain text, under exactly these headings, in this order and in English, each present even when there is nothing to say (write \"none\"):",
+  "",
+  ...SUMMARY_SECTIONS.map(([title, what]) => `## ${title}\n(${what})`),
+  "",
+  "You are writing to yourself: the agent reads it INSTEAD of that part, as its own earlier work. Copy paths, ids, commands, numbers and error messages exactly. Say what was verified and what was only assumed. " +
+    "If the conversation opens with an earlier summary, update it: keep what still holds, drop what is superseded, add what is new. " +
+    "Use short bullets, and stay under about 1,500 words: when it gets long, condense what is finished before what is open.",
+].join("\n");
+
+/**
+ * The requests to try for a summary of `messages`, best first. The messages themselves show who said what;
+ * the transcript is for a model that answered them with a tool call, or an endpoint that refuses tool
+ * messages when no tools are declared.
+ */
+export function summaryRequests(messages: ModelMessage[]): ModelMessage[][] {
+  const asked = shortened(messages);
+  // Two user messages in a row are refused by some chat templates: the request joins one that is already last.
+  const last = asked.at(-1);
+  const before = last?.role === "user" ? (typeof last.content === "string" ? textParts([last.content]) : last.content) : null;
+  if (before) asked.pop();
+  return [
+    [...asked, { role: "user", content: before ? [...before, ...textParts([SUMMARY_REQUEST])] : SUMMARY_REQUEST }],
+    [{ role: "user", content: `<transcript>\n${transcriptOf(messages)}\n</transcript>\n\n${SUMMARY_REQUEST}` }],
+  ];
+}
+
+/**
+ * Tool-call markup, as models write it when nothing parses it: DeepSeek's, in the spellings seen, anywhere; the
+ * common tags at the start of a line, or anywhere with what makes one a call (a JSON body, a `name=`), since prose
+ * about code names such things too.
+ */
+const TOOL_CALL_MARKUP = /<\/?\s*[|｜]+\s*(?:DSML|tool[_▁]call)|^\s*<\/?(?:antml:)?(?:tool_calls?|tool_use|function_calls?|invoke)(?:\s[^>\n]*)?>|<(?:antml:)?(?:tool_calls?|tool_use|function_calls?|invoke)(?:>\s*\{\s*"|\s[^>\n]*\bname=)/im;
+
+/** `text` without what it quotes: fenced blocks and code spans. */
+const withoutQuotes = (text: string): string => text.replace(/^[ \t]*```[\s\S]*?^[ \t]*```/gm, "").replace(/(`+)[^`\n]+\1/g, "");
+
+/**
+ * Where each heading of a summary is in `text`, or -1. A marked line (`#`, `**`) is one by its first word, as
+ * models reword the rest (`## Open questions`); an unmarked one must be the whole title (`Next steps:`). A list
+ * item is never one.
+ */
+const headingsIn = (text: string): Array<{ start: number; end: number }> =>
+  SUMMARY_SECTIONS.map(([title]) => {
+    const first = title.split(" ")[0]!;
+    const m = new RegExp(`^(?:[^\\p{L}\\n-]*#|\\*\\*)[^\\p{L}\\n]*${first}\\b|^[^\\p{L}\\n-]*${title}s?(?=[^\\p{L}\\n]*$|[*_ \\t]*[:(])`, "imu").exec(text);
+    return m ? { start: m.index, end: m.index + m[0].length } : { start: -1, end: -1 };
+  });
+
+/**
+ * Why `text` cannot stand in for the older turns, or null when it can. First of all it must HAVE what a summary
+ * has, every heading and a goal under the first: a wrong answer can look like anything, and a line about what
+ * comes next is as useless as a tool call. The last heading also shows the text was not cut off. Then it must not
+ * hold a tool call as well, before or after; one it quotes is only talked about.
+ */
+export function summaryProblem(text: string, finishReason?: string): string | null {
+  const t = text.trim();
+  if (!t) return "the model wrote no text";
+  if (finishReason === "length") return "the summary was cut off at the model's output limit";
+  const starts = t.slice(0, 80).replace(/\s+/g, " ");
+  const at = headingsIn(t);
+  if (at.some((h) => h.start < 0)) return `the model did not write a summary; its answer starts: ${starts}`;
+  const next = Math.min(...at.slice(1).map((h) => (h.start > at[0]!.start ? h.start : t.length)));
+  const goal = t.slice(at[0]!.end, next).replace(`(${SUMMARY_SECTIONS[0][1]})`, "");
+  if (!/[\p{L}\p{N}]/u.test(goal.replace(/\bnone\b/i, ""))) return "the model wrote the summary's headings with no goal under them";
+  // Quotes count from the first heading on: a fence opened before it holds the whole answer.
+  if (TOOL_CALL_MARKUP.test(t.slice(0, at[0]!.start)) || TOOL_CALL_MARKUP.test(withoutQuotes(t.slice(at[0]!.start)))) return "the model wrote a tool call beside the summary";
+  return null;
+}
+
+/** A message the agent was given, under its author's header. */
+interface Given {
+  author: "user" | "host";
+  text: string;
+}
+
+const partTexts = (m: ModelMessage): string[] => (typeof m.content === "string" ? [m.content] : (m.content as Parts).map((p) => (p.type === "text" ? p.text : IMAGE_NOTE)));
+
+/** Messages under their headers (messages.ts), taken apart again: a part that does not open with one goes on with the message before it. */
+function underHeaders(parts: string[]): Given[] {
+  const out: Given[] = [];
+  for (const text of parts) {
+    const author = text.startsWith(HOST_HEADER) ? "host" : text.startsWith(USER_HEADER) ? "user" : null;
+    if (author) out.push({ author, text });
+    else if (out.length) out.at(-1)!.text += `\n${text}`;
+  }
+  return out;
+}
+
+/**
+ * The messages a user message carries. One the user alone wrote has no header, and a header in ITS text is the
+ * user's own typing, escaped here: a string is always such a message, and a list of parts is when it opens with none.
+ */
+function givenIn(m: ModelMessage): Given[] {
+  if (m.role !== "user" || isToolImages(m)) return [];
+  const { own, late } = splitOpening(m);
+  const parts = partTexts(own);
+  if (isArrivals(m)) return underHeaders(parts.slice(1));
+  const headed = typeof own.content !== "string" && (parts[0]?.startsWith(HOST_HEADER) || parts[0]?.startsWith(USER_HEADER));
+  return [...(headed ? underHeaders(parts) : [{ author: "user" as const, text: `${USER_HEADER}\n${plain(parts.join("\n"))}` }]), ...late];
+}
+
+/** A message that opened a turn, without what a compaction put after it (`summarized`), and that apart. */
+function splitOpening(opening: ModelMessage): { own: ModelMessage; late: Given[] } {
+  const at = typeof opening.content === "string" ? -1 : partTexts(opening).indexOf(ARRIVALS_PREFIX);
+  if (at < 1) return { own: opening, late: [] };
+  return { own: { role: "user", content: (opening.content as Parts).slice(0, at) }, late: underHeaders(partTexts(opening).slice(at + 1)) };
+}
+
+/** What of `given` fits in `budget` tokens, in its own order: the user's own words first, the newest first; the one that crosses it is cut. */
+function withinBudget<T extends Given>(given: T[], budget: number): T[] {
+  const kept = new Map<T, T>();
+  let left = budget;
+  for (const g of [...given.filter((x) => x.author === "user").reverse(), ...given.filter((x) => x.author === "host").reverse()]) {
+    const tokens = textTokens(g.text);
+    if (tokens <= left) kept.set(g, g);
+    else if (left >= 100) kept.set(g, { ...g, text: clipMiddle(g.text, Math.floor((g.text.length * left) / tokens)) });
+    left -= tokens;
+    if (left <= 0) break;
+  }
+  return given.flatMap((g) => kept.get(g) ?? []);
+}
+
+const textParts = (texts: string[]): Parts => texts.map((text) => ({ type: "text" as const, text }));
+
+/**
+ * What replaces `older`: the summary with the messages the agent was given earlier, then the message that opened
+ * the turn being worked on, with what arrived later in that turn after it. In that order, because a correction
+ * read before the request it corrects would read as overruled by it.
+ */
+function summarized(older: ModelMessage[], turnOpening: ModelMessage | null, summary: string, budget: number): ModelMessage[] {
+  // An earlier summary with the request merged into it (a conversation carried to Claude and back) is replaced
+  // like any summary: the request is one of the messages kept from it.
+  const opening = turnOpening && turnOpening === older[0] && isSummary(turnOpening) ? null : turnOpening;
+  const turnAt = opening ? older.lastIndexOf(opening) : older.length;
+  // Apart from the request itself, what an earlier compaction put after it counts again: the budget is for all
+  // that is kept, not for what each compaction adds.
+  const split = opening ? splitOpening(opening) : null;
+  const given = older.flatMap((m, i) => {
+    // Only the first message can be an earlier summary: anywhere else its opening line is somebody's words.
+    const those = i === turnAt ? split!.late : i === 0 && isSummary(m) ? underHeaders(partTexts(m).slice(1).filter((t) => t !== ARRIVALS_PREFIX)) : givenIn(m);
+    return those.map((g) => ({ ...g, late: i >= turnAt }));
+  });
+  const kept = withinBudget(given, budget);
+  const before = kept.filter((g) => !g.late).map((g) => g.text);
+  const after = kept.filter((g) => g.late).map((g) => g.text);
+  const text = `${SUMMARY_PREFIX}\n${SUMMARY_CONTINUITY}\n\n${plain(summary)}`;
+  const head: ModelMessage = { role: "user", content: before.length ? textParts([text, KEPT_MESSAGES_PREFIX, ...before]) : text };
+  if (!split) return [head];
+  // Pruned, so an image it carried does not come back at full weight.
+  const [open] = prune([split.own]);
+  if (!after.length) return [head, open!];
+  // A string is always the user's; as a part it has to say so, or a header they typed would read as the driver's.
+  const own: Parts = typeof open!.content === "string" ? textParts([plain(open!.content)]) : (open!.content as Parts);
+  return [head, { role: "user", content: [...own, ...textParts([ARRIVALS_PREFIX, ...after])] }];
+}
 
 /**
  * The default: prune the older steps; if that is not enough, summarize them; if even that is not enough
@@ -213,10 +454,8 @@ export const defaultCompactor: Compactor = async (input) => {
     const pruned = prune(older);
     next = [...pruned, ...recent];
     if (!fits(next)) {
-      const summary = (await input.summarize(transcriptOf(pruned))).trim();
-      // The request being worked on, word for word, when the cut fell inside its turn. Pruned, so an
-      // image it carried does not come back at full weight.
-      if (summary) next = [{ role: "user", content: `${SUMMARY_PREFIX}\n\n${summary}` }, ...(opening ? prune([opening]) : []), ...recent];
+      const summary = (await input.summarize(older)).trim();
+      if (summary) next = [...summarized(older, opening, summary, Math.min(KEEP_GIVEN_TOKENS, goal * KEEP_GIVEN_FRACTION)), ...recent];
     }
   }
   if (!fits(next)) next = pruneAllButLastStep(next);
