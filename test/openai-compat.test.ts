@@ -5,7 +5,7 @@ import type { ModelMessage } from "ai";
 import { MockLanguageModelV4, convertArrayToReadableStream } from "ai/test";
 import { z } from "zod";
 import type { ToolBoundary } from "../src/boundary.ts";
-import { OpenAICompatBackend, toToolOutput, unansweredCalls, wireToolName, type CompactionReport, type ConversationStore } from "../src/openai-compat/backend.ts";
+import { isTooLong, OpenAICompatBackend, toToolOutput, unansweredCalls, wireToolName, type CompactionReport, type ConversationStore } from "../src/openai-compat/backend.ts";
 import type { TurnMessage } from "../src/message.ts";
 import { ARRIVALS_PREFIX, HOST_HEADER, USER_HEADER } from "../src/openai-compat/messages.ts";
 import { estimateTokens, SUMMARY_PREFIX, SUMMARY_SECTIONS } from "../src/openai-compat/compaction.ts";
@@ -836,6 +836,88 @@ describe("a context that must fit the window", () => {
     expect(whole + left).toBe(60);
     expect(reports.every((r) => r.summarized && !r.summaryError && !r.droppedSteps)).toBe(true);
     expect(reports.length).toBeLessThan(20);
+  });
+
+  test("a request the endpoint refuses as too long, whatever we estimated, is compacted and sent once more", async () => {
+    const run = async (refusals: number, message = `maximum context length is ${WINDOW} tokens`, size = 300) => {
+      const store = memoryStore();
+      for (let i = 0; i < 12; i++) await store.append("conv-1", [{ role: "user", content: `ask ${i}` }, { role: "assistant", content: [{ type: "text", text: "p".repeat(size) }] }]);
+      let sent = 0;
+      const model = new MockLanguageModelV4({
+        doStream: async () => {
+          if (sent++ < refusals) throw new Error(message);
+          return { stream: convertArrayToReadableStream(says("done")) };
+        },
+      });
+      const { b, reports } = make(model, summarizer(goodSummary), store);
+      const text = await b.continueRun({ prompt: "go on", tools: [], backendSessionId: "conv-1" }, {}).then((r) => r.text, (e: Error) => `failed: ${e.message}`);
+      return { text, sent, reports };
+    };
+    expect(await run(1)).toMatchObject({ text: "done", sent: 2, reports: [{ summarized: true }] });
+    expect(await run(9)).toMatchObject({ text: expect.stringContaining("maximum context length"), sent: 2 }); // once, not for ever
+    expect(await run(9, "bad key")).toMatchObject({ text: "failed: bad key", sent: 1, reports: [] });
+
+    const scriptedTurn = async (steps: Array<LanguageModelV4StreamPart[] | Error>) => {
+      let sent = 0;
+      const model = new MockLanguageModelV4({
+        doStream: async () => {
+          const s = steps[sent++]!;
+          if (s instanceof Error) throw s;
+          return { stream: convertArrayToReadableStream(s) };
+        },
+      });
+      const { b } = make(model, summarizer(goodSummary));
+      const text = await b.run({ prompt: "go", tools: [prints("x".repeat(3_000))] }, {}).then((r) => r.text, (e: Error) => `failed: ${e.message}`);
+      return { text, sent };
+    };
+    const tooLong = new Error("maximum context length exceeded");
+    // Each step has its own second chance.
+    expect(await scriptedTurn([calls("ws__cat", {}, "a"), calls("ws__cat", {}, "b"), tooLong, calls("ws__cat", {}, "c"), tooLong, says("done")])).toEqual({ text: "done", sent: 6 });
+    // Nothing can be cut: not sent again as it was. Nor once the host was handed a part of the answer.
+    expect(await scriptedTurn([tooLong, says("done")])).toEqual({ text: `failed: ${tooLong.message}`, sent: 1 });
+    expect(await scriptedTurn([calls("ws__cat", {}, "a"), calls("ws__cat", {}, "b"), [...says("half").slice(0, 2), { type: "error", error: tooLong }], says("done")])).toEqual({ text: `failed: ${tooLong.message}`, sent: 3 });
+    for (const part of [says("", "thinking").slice(0, 2), calls("ws__cat", {}, "c").slice(0, 1), calls("ws__cat", {}, "c").slice(0, 3)])
+      expect(await scriptedTurn([calls("ws__cat", {}, "a"), calls("ws__cat", {}, "b"), [...part, { type: "error", error: tooLong }], says("done")])).toEqual({ text: `failed: ${tooLong.message}`, sent: 3 });
+  });
+
+  test("isTooLong knows the ways endpoints say it, and is not taken in by a rate limit", () => {
+    for (const m of ["This model's maximum context length is 65536 tokens. However, you requested 70000 tokens", "prompt is too long: 210000 tokens > 200000 maximum", "context_length_exceeded", "The input token count (1200000) exceeds the maximum number of tokens allowed", "Input is too long for requested model", "the request exceeds the available context size"]) expect(isTooLong(new Error(m))).toBe(true);
+    expect(isTooLong(Object.assign(new Error("Bad Request"), { statusCode: 400, responseBody: '{"error":{"code":"context_length_exceeded"}}' }))).toBe(true);
+    expect(isTooLong(Object.assign(new Error("too many tokens per minute, context window"), { statusCode: 429 }))).toBe(false);
+    for (const m of ["model not found", "invalid tool call", "insufficient balance", "max_tokens must not exceed 8192", "The requested max tokens must not exceed 8192", "tool name exceeds maximum length of 64"]) expect(isTooLong(new Error(m))).toBe(false);
+    expect(isTooLong(null)).toBe(false);
+    for (const m of [
+      "This model's maximum prompt length is 131072 but the request contains 537812 tokens",
+      "Your request exceeded model token limit: 262144",
+      "Prompt exceeds max length",
+      "Range of input length should be [1, 129024]",
+      "Please reduce the length of the messages or completion",
+      "The decoder prompt (length 40000) is longer than the maximum model length of 32768",
+    ]) expect(isTooLong(Object.assign(new Error(m), { statusCode: 400 }))).toBe(true);
+    for (const m of ["Request too large for m on tokens per min (TPM): Limit 30000, Requested 40000", "Too many tokens, please wait before trying again."]) {
+      expect(isTooLong(new Error(m))).toBe(false);
+      expect(isTooLong(Object.assign(new Error(m), { statusCode: 413 }))).toBe(false);
+    }
+    // What a 400 says beside it, or a model's name, does not make it one.
+    expect(isTooLong(Object.assign(new Error("prompt is too long"), { statusCode: 400, responseBody: "...add a rate limiter, see your quota" }))).toBe(true);
+    expect(isTooLong(new Error("maximum context length is 131072 tokens (model: super-mini)"))).toBe(true);
+  });
+
+  test("a rate limit the SDK gave up retrying leaves the history as it is", async () => {
+    let sent = 0;
+    const server = Bun.serve({ port: 0, fetch: () => (sent++, Response.json({ error: { message: "Too many tokens" } }, { status: 429, headers: { "retry-after-ms": "1" } })) });
+    try {
+      const store = memoryStore();
+      for (let i = 0; i < 12; i++) await store.append("conv-1", [{ role: "user", content: `ask ${i}` }, { role: "assistant", content: [{ type: "text", text: "p".repeat(3_000) }] }]);
+      const before = structuredClone(store.all.get("conv-1")!);
+      const reports: CompactionReport[] = [];
+      const b = new OpenAICompatBackend({ provider: { name: "local", baseURL: `http://localhost:${server.port}` }, store, defaultModel: "m1", compaction: { contextWindow: WINDOW }, onCompaction: (r) => reports.push(r) });
+      await expect(b.continueRun({ prompt: "go on", tools: [], backendSessionId: "conv-1" }, {})).rejects.toThrow("Too many tokens");
+      expect({ sent, reports }).toEqual({ sent: 3, reports: [] });
+      expect(store.all.get("conv-1")!.slice(0, 24)).toEqual(before);
+    } finally {
+      await server.stop(true);
+    }
   });
 
   test.each([[24_000, 3_000, 15], [30_000, 3_000, 15], [40_000, 2_000, 15], [50_000, 2_000, 24]])("a request of %d characters, steps of %d: a good summary is not paid for at every step", async (ask, prose, most) => {

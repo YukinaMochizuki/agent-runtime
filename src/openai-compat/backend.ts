@@ -243,6 +243,25 @@ export function unansweredCalls(history: ModelMessage[]): Array<{ toolCallId: st
   return out;
 }
 
+/** Whether an endpoint refused a request because it is longer than the model's context. There is no code for it that they share, only the words. */
+export function isTooLong(e: unknown): boolean {
+  // Once the SDK has given up retrying, what the endpoint said is inside its own error.
+  const { statusCode, message, responseBody } = ((e as { lastError?: unknown } | null)?.lastError ?? e ?? {}) as { statusCode?: number; message?: string; responseBody?: string };
+  if (statusCode !== undefined && ![400, 413, 422].includes(statusCode)) return false;
+  const maybeRate = statusCode === undefined || statusCode === 413; // some endpoints answer a rate limit with 413
+  const said = `${message ?? ""} ${responseBody ?? ""}`;
+  if (maybeRate && /\brate.?limit|\bper[ _-]?(min|minute|hour|day)\b|please wait|\bquota\b/i.test(said)) return false; // it counts tokens too, but a shorter history is no answer to it
+  return TOO_LONG.some((how) => how.test(said));
+}
+
+const TOO_LONG = [
+  /context[ _-]?(length|window|size|limit)|maximum context/i,
+  /(prompt|input|request)( \w+)? (is |are )?too (long|large)|too many (input |prompt )?tokens/i,
+  /(?<!\bmax )\b(token count|tokens?) .{0,40}exceed/i, // not `max_tokens`, which is about the answer
+  /(prompt|input|request|messages) exceed\w* .{0,20}(token limit|max(imum)? length)/i,
+  /maximum (prompt|input|model|sequence) length|range of input length|reduce the length of the (messages|prompt|input)/i,
+];
+
 /** How many messages of `history` lead up to the last answer that ended a turn (one that calls no tool), itself included. */
 function lastAnswer(history: ModelMessage[]): number {
   return 1 + history.findLastIndex((m) => m.role === "assistant" && (typeof m.content === "string" || !m.content.some((p) => p.type === "tool-call")));
@@ -323,11 +342,15 @@ export class OpenAICompatBackend implements BackendAdapter {
     const resultLimit = this.opts.maxToolResultTokens ?? toolResultLimit(this.opts.compaction ? this.opts.compaction.contextWindow : undefined);
     // The step of this turn's last compaction ATTEMPT, and of the last one that asked for a summary in vain.
     const last = { attempt: -Infinity, failed: -Infinity };
+    let refused: unknown = null; // how the endpoint refused this step's request as too long, while it is being sent again
     for (let step = 0; ; step++) {
       signal?.throwIfAborted();
       if (step >= maxSteps) throw new Error(`stopped after ${maxSteps} model calls in one turn without a final answer`);
-      const used = measured ? measured.tokens + estimateTokens(messages.slice(measured.messages)) : overhead + estimateTokens(messages);
+      let used = measured ? measured.tokens + estimateTokens(messages.slice(measured.messages)) : overhead + estimateTokens(messages);
+      // The endpoint counts more than we did: at least the window.
+      if (refused && this.opts.compaction) used = Math.max(used, this.opts.compaction.contextWindow);
       const attempt = await this.compactIfNeeded(id, messages, used, overhead, model, { attempt: step - last.attempt, failed: step - last.failed }, signal, opts.onCompaction);
+      if (refused && !attempt?.next) throw refused; // nothing to send that it has not refused already
       if (attempt) {
         // An attempt that changed nothing (nothing to cut, a summary that failed, a result refused) counts
         // too: trying again at the very next step would only pay for the same summary again.
@@ -351,8 +374,10 @@ export class OpenAICompatBackend implements BackendAdapter {
         ...(effort ? { providerOptions: { [this.opts.provider.name]: { reasoningEffort: effort } } } : {}),
       });
       let stepText = "";
+      let begun = false; // the host was handed some of this answer
       let failed: unknown = null;
       for await (const part of result.stream) {
+        begun ||= ["text-delta", "reasoning-delta", "tool-input-start", "tool-call"].includes(part.type);
         switch (part.type) {
           case "text-delta":
             stepText += part.text;
@@ -375,7 +400,17 @@ export class OpenAICompatBackend implements BackendAdapter {
             break;
         }
       }
-      if (failed) throw failed instanceof Error ? failed : new Error(String(failed));
+      if (failed) {
+        // An estimate can be wrong, and a history the endpoint refuses would be refused again on every continue:
+        // compact it and send the step once more. Not when the host was handed a part of the answer: it would get both.
+        if (!refused && !begun && this.opts.compaction && this.opts.store.compact && !signal?.aborted && isTooLong(failed)) {
+          refused = failed;
+          step--;
+          continue;
+        }
+        throw failed instanceof Error ? failed : new Error(String(failed));
+      }
+      refused = null;
       const finalStep = await result.finalStep;
       const u = finalStep.usage;
       // The LAST call's usage is the context's size now; per-turn sums of every call would read as a

@@ -148,7 +148,8 @@ its start and end, with a line that tells the model to ask for less. A history s
 above is compacted at once, the default compactor giving up more in this order: the inputs of older calls, the
 agent's own older prose, its oldest steps (a note tells the agent, `droppedSteps` in the report the host), and
 last the results it is about to read (first, when they do not fit beside what always stays). What the user and
-the host wrote is cut only by the budget above. A summary that
+the host wrote is cut only by the budget above. Sizes are estimates between two measured requests; when the
+endpoint still refuses one as too long, the history is compacted and the request sent once more. A summary that
 failed is asked for again only after `keepRecentSteps` more steps, and none is asked for when it would save
 little that pruning does not.
 
