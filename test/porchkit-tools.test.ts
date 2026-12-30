@@ -8,6 +8,8 @@ import {
   Porchkit,
   PorchkitError,
   porchkitTools,
+  CUT_BY_PAYWALL,
+  READ_BLOCKED,
   READ_SHELL,
   renderRead,
   sheetPlan,
@@ -31,6 +33,7 @@ const SHELL = "https://app.example.com/shell";
 const EMPTY = "https://app.example.com/empty";
 const BUSY = "https://busy.example.com/v";
 const WALL = "https://wall.example.com/v";
+const BLOCKED = "https://wall.example.com/robot";
 const VIDEO_PAGE = "https://video.example.com/page-with-only-a-video";
 const GALLERY = "https://photos.example.com/gallery";
 const READ_ON = "https://news.example.com/long";
@@ -66,6 +69,7 @@ class FakePorchkit {
     const url = body.url as string | undefined;
     if (url === BUSY) return Response.json({ error: "rate_limited", detail: "budget used", reason: "budget" }, { status: 429, headers: { "retry-after": "180" } });
     if (url === WALL) return Response.json({ error: "unavailable", detail: "members only" }, { status: 422 });
+    if (url === BLOCKED) return Response.json({ error: "upstream_blocked", detail: "the site answered a bot check" }, { status: 502 });
     switch (u.pathname) {
       case "/read":
         return Response.json(this.read(url!));
@@ -158,6 +162,27 @@ describe("read_link", () => {
     expect(t).toContain("…(cut at character 30 of 90. To read on, call read_link again with offset: 30 (free: it comes from the cache). Or keep the whole text elsewhere.)");
   });
 
+  test("an article a paywall cut says so above its text, in every window; one that is not says nothing", () => {
+    const page = { kind: "page" as const, title: "An example article", canonical_url: PAGE, markdown: "The first paragraph." };
+    const cut = renderRead({ ...page, cut_by_paywall: true }).text;
+    expect(cut.indexOf(CUT_BY_PAYWALL)).toBeGreaterThan(cut.indexOf("An example article"));
+    expect(cut.indexOf(CUT_BY_PAYWALL)).toBeLessThan(cut.indexOf("The first paragraph."));
+    expect(renderRead({ ...page, cut_by_paywall: true, offset: 9000 }).text).toContain(CUT_BY_PAYWALL);
+    expect(renderRead({ ...page, cut_by_paywall: false }).text).toBe(renderRead(page).text);
+    expect(renderRead(page).text).not.toContain("INCOMPLETE");
+    // Cut to nothing: still a page that says it is cut, not an empty read.
+    const bare = { kind: "page" as const, title: null, markdown: "", cut_by_paywall: true };
+    expect(emptyRead(bare)).toBeNull();
+    expect(renderRead(bare).text).toContain(CUT_BY_PAYWALL);
+  });
+
+  test("a site's bot check is said to be one, not a login; the host's hint follows", async () => {
+    const r = await call("read_link", { url: BLOCKED });
+    expect(r.isError).toBe(true);
+    expect(textOf(r)).toBe(`${READ_BLOCKED} Say it couldn't be read, and why.`);
+    expect(textOf(await call("read_link", { url: BLOCKED }, { retryHint: "Try another way in." }))).toBe(`${READ_BLOCKED} Try another way in.`);
+  });
+
   test("an answer that is only a JavaScript shell, or empty, is an error, never a page; the host's hint follows", async () => {
     const shell = await call("read_link", { url: SHELL });
     expect(shell.isError).toBe(true);
@@ -201,7 +226,7 @@ describe("read_link", () => {
       .tools.find((t) => t.name === "read_link")!
       .handler({ url: PAGE });
     expect(textOf(bad)).toBe("Refused: check the token.");
-    expect(textOf(await call("read_link", { url: WALL }, { retryHint: "Try another way in." }))).toStartWith("read_link couldn't read this link: it reads anonymously");
+    expect(textOf(await call("read_link", { url: WALL }, { retryHint: "Try another way in." }))).toMatch(/^read_link couldn't read this link: it reads anonymously.* It may be behind a login.*\(The site said: members only\.?\) Try another way in\.$/);
   });
 
   test("nothing leaks porchkit's address or the token when it cannot be reached", async () => {

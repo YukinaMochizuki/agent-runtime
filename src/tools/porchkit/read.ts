@@ -1,6 +1,6 @@
 import type { ToolContent } from "../../tool.ts";
 import { FILE_KEY, PorchkitError, type Account, type Page, type Porchkit, type Post, type PostImage, type PostVideo, type Raw, type ReadAnswer } from "./client.ts";
-import { describeRead, probeText, songText, timeLabel, type PorchkitWording } from "./text.ts";
+import { CUT_BY_PAYWALL, describeRead, probeText, songText, timeLabel, type PorchkitWording } from "./text.ts";
 
 /**
  * READING A LINK: read_link asks porchkit's `POST /read` and hands the model compact text, never porchkit's JSON:
@@ -12,8 +12,9 @@ import { describeRead, probeText, songText, timeLabel, type PorchkitWording } fr
  *            and a line saying that video_subs / video_sheet / video_song with its `media_url` give more. At most
  *            `MAX_READ_IMAGES` images per call, the rest counted and said so; a reply's images are counted, not
  *            fetched.
- *   page     title, byline, date, the markdown; when cut, how to read on (`offset`, free: from porchkit's cache),
- *            and a host's own sentence after it (`readOnNote`).
+ *   page     title, byline, date, a warning when a paywall cut the text (`CUT_BY_PAYWALL`, above it, so that it is
+ *            read first; in every window of a long page), the markdown; when porchkit's window cut it, how to
+ *            read on (`offset`, free: from porchkit's cache), and a host's own sentence after it (`readOnNote`).
  *   raw      the text, with the same read-on line when cut.
  *   account  a social profile: name and @handle, verified / private, the link, the counts the site gave (a missing
  *            one is said to be missing, never filled in), its ids, the bio, the avatar as an image block.
@@ -98,7 +99,8 @@ export function emptyRead(a: ReadAnswer, opts: { offset?: number } = {}): Porchk
   if (a.kind !== "page") return null;
   const readOn = (opts.offset ?? 0) > 0 || (a.offset ?? 0) > 0;
   const carries = !!title.trim() || !!a.videos?.length || !!a.images?.length || !!a.links?.length;
-  if (readOn || carries) return null;
+  // A page a paywall cut to nothing is known to be cut, and is rendered saying so.
+  if (readOn || carries || a.cut_by_paywall) return null;
   if (!t) return new PorchkitError(502, "empty_read", "it holds no text");
   // A few CJK characters are a sentence: "almost no text" is judged on other scripts only.
   if (t.length < MIN_TEXT && !CJK.test(t)) return new PorchkitError(502, "empty_read", `it holds almost no text ("${t}")`);
@@ -331,6 +333,7 @@ export function renderRead(a: ReadAnswer, opts: RenderOptions = {}): Rendered {
     const mirror = viaMirror(a.via);
     if (mirror) out.push(mirror);
     if (a.offset) out.push(`(from character ${n(a.offset)}${a.total_chars ? ` of ${n(a.total_chars)}` : ""})`);
+    if (a.cut_by_paywall) out.push("", CUT_BY_PAYWALL);
     out.push("", a.markdown.trim() || "(no text could be read from it)");
     const cut = cutLine(a, opts.readOnNote);
     if (cut) out.push("", cut);
