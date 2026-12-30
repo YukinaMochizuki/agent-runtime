@@ -233,6 +233,8 @@ export interface Page {
   site_name?: string | null;
   lang?: string | null;
   markdown: string;
+  /** The page's own text certainly stops at a paywall. Not `truncated`, porchkit's window. Absent or false: nothing certain was found. */
+  cut_by_paywall?: boolean;
   truncated?: boolean;
   offset?: number;
   next_offset?: number | null;

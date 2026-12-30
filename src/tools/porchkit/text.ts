@@ -85,16 +85,19 @@ export function waitLabel(sec: number): string {
 export const UNAVAILABLE =
   "This video can't be had: it is behind a login (members-only, age-restricted or private), or removed or region-locked, and videos are only ever fetched anonymously, without anyone's account. Say so plainly rather than guessing at what it shows.";
 
-/** What the model is told about a link behind a login (422 `unavailable` from `/read`), before the site's own words. */
+/**
+ * What the model is told about a link the site refused (422 `unavailable` from `/read`: a login, or a refusal porchkit
+ * cannot tell from one), before the site's own words.
+ */
 export const READ_UNAVAILABLE =
-  "This link can't be read: it is behind a login, private, removed or region-locked, and links are only ever read anonymously, without anyone's account. Say so plainly rather than guessing at what it says.";
+  "This link can't be read: links are only ever read anonymously, without anyone's account, and the site refused. It may be behind a login, private, removed or region-locked, or the site may refuse automated readers. Say so plainly rather than guessing at what it says, or at which of these it is unless the site says.";
 
 /**
  * `READ_UNAVAILABLE` where the host has another way in (`describeRead`'s `retryHint`): read_link itself is still
  * anonymous, so "can't be read" is not yet true.
  */
 export const READ_UNAVAILABLE_ANON =
-  "read_link couldn't read this link: it reads anonymously, without anyone's account, and the site shows it only behind a login or to some audiences, or it is private, removed or region-locked.";
+  "read_link couldn't read this link: it reads anonymously, without anyone's account, and the site refused. It may be behind a login or shown only to some audiences, private, removed or region-locked, or the site may refuse automated readers.";
 
 /**
  * What the model is told when a page is only a JavaScript shell (502 `upstream_shell` from `/read`, or an answer
@@ -104,8 +107,16 @@ export const READ_UNAVAILABLE_ANON =
 export const READ_SHELL =
   "read_link couldn't read this link: the site sent only an empty shell that needs JavaScript to show anything (a loading or \"please wait\" screen), even once the media service had run the page's scripts. That is not what the page says: don't judge it, or whose it is, from that.";
 
+/** What the model is told when the site answers a bot check instead of the page (502 `upstream_blocked` from `/read`). */
+export const READ_BLOCKED =
+  "read_link couldn't read this link: the site answered a check for automated readers (a bot check) instead of the page. That is not a login, and asking read_link again rarely helps; an ordinary browser usually opens the page.";
+
+/** What stands above the text of a page a paywall cut (`cut_by_paywall`). */
+export const CUT_BY_PAYWALL =
+  "INCOMPLETE: a paywall cuts this article off. The text below is only from what the site shows for free (the article's beginning, or just its subscription offers), not the whole article. Say so when you use it, and don't guess at the rest.";
+
 /** The codes of `/read` after which `describeRead` appends a host's `retryHint`. */
-export const READ_RETRY_CODES: readonly string[] = ["unavailable", "upstream_failed", "upstream_timeout", "upstream_shell"];
+export const READ_RETRY_CODES: readonly string[] = ["unavailable", "upstream_failed", "upstream_timeout", "upstream_shell", "upstream_blocked"];
 
 /** What the model is told when the site lists subtitles that cannot be read (502 `subs_unparsed`). */
 export const SUBS_UNPARSED =
@@ -198,23 +209,23 @@ export interface DescribeReadOptions {
   wording?: Partial<PorchkitWording>;
   /**
    * A host's other way in (a signed-in browser, say), as a sentence. With it, `unavailable`, `upstream_failed`,
-   * `upstream_timeout` and `upstream_shell` end with it (and `unavailable` no longer says links are only ever read
-   * anonymously: `READ_UNAVAILABLE_ANON`); every other code is unchanged. Never for `rate_limited`.
+   * `upstream_timeout`, `upstream_shell` and `upstream_blocked` end with it (and `unavailable` no longer says the
+   * link can't be read: `READ_UNAVAILABLE_ANON`); every other code is unchanged. Never for `rate_limited`.
    */
   retryHint?: string;
 }
 
 /**
  * `describe` for `POST /read` (read_link): the same sentences, said of a link rather than a video where they differ
- * (a login wall, the budget, a type it does not read, a JavaScript shell: `READ_SHELL`, also for `empty_read`, the
- * guard's own code for an answer with nothing in it).
+ * (a login wall, the budget, a type it does not read, a bot check: `READ_BLOCKED`, a JavaScript shell:
+ * `READ_SHELL`, also for `empty_read`, the guard's own code for an answer with nothing in it).
  */
 export function describeRead(e: unknown, opts: DescribeReadOptions = {}): string {
   if (!(e instanceof PorchkitError)) return describe(e, opts.wording);
   const detail = sentence(e.detail);
   if (opts.retryHint && READ_RETRY_CODES.includes(e.code)) {
-    const said = e.code === "unavailable" ? `${READ_UNAVAILABLE_ANON} (The site said: ${detail})` : e.code === "upstream_shell" ? READ_SHELL : describe(e, opts.wording);
-    return `${said} ${opts.retryHint}`;
+    const said: Record<string, string> = { unavailable: `${READ_UNAVAILABLE_ANON} (The site said: ${detail})`, upstream_shell: READ_SHELL, upstream_blocked: READ_BLOCKED };
+    return `${said[e.code] ?? describe(e, opts.wording)} ${opts.retryHint}`;
   }
   switch (e.code) {
     case "unavailable":
@@ -228,6 +239,8 @@ export function describeRead(e: unknown, opts: DescribeReadOptions = {}): string
       return `Nothing to read there: ${detail}`;
     case "upstream_shell":
       return `${READ_SHELL} Say it couldn't be read.`;
+    case "upstream_blocked":
+      return `${READ_BLOCKED} Say it couldn't be read, and why.`;
     case "empty_read":
       return `read_link couldn't read this link: the media service answered, but ${e.detail}. That is a failed read, not what the page says: don't judge the page, or whose it is, from it. Say it couldn't be read.`;
     case "rate_limited":

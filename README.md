@@ -46,7 +46,9 @@ started), hear what was used (`onAnswer`), give its own sentences (`wording`, `r
 and add other sources to a video tool besides `url`: one that resolves to a URL the tool then uses on its
 normal path (`video.<tool>.sources` with `resolve`, or `signedLink`: an id the host turns into a
 short-lived link), or, for something that is not a URL at all, one that makes the whole call (`handle`).
-A JavaScript shell porchkit lets through is an error the model is told about, never a page.
+A JavaScript shell porchkit lets through is an error the model is told about, never a page. An article a
+paywall cut (`cut_by_paywall`) is rendered with that said above its text, and a site's bot check
+(`upstream_blocked`) is an error that says it is not a login.
 
 ### The tool boundary
 
