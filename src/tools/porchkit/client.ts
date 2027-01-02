@@ -1,10 +1,11 @@
 /**
- * The client for porchkit, a media relay: it reads links (posts, pages, raw text, accounts) and looks at videos
- * (probe, subtitles, contact sheets, song recognition) on its caller's behalf. A caller reaches it with a bearer token.
+ * The client for porchkit, a media relay: it reads links (posts, pages, raw text, pictures, PDFs, accounts) and looks
+ * at videos (probe, subtitles, contact sheets, song recognition) on its caller's behalf. A caller reaches it with a
+ * bearer token.
  *
  * The calls the looking tools make, and what they send:
  *
- *   POST /read {url, comments?, video?, offset?, wait?}   a link read: kind post | page | raw | account; images and
+ *   POST /read {url, comments?, video?, offset?, wait?}   a link read (`ReadAnswer`, by `kind`); images and
  *                                                          whole texts are file keys, fetched with GET /files/<key>
  *                                                          (`speculative?` too, for a host's own look-ahead: a
  *                                                          speculative read says less, so the tools never send it)
@@ -15,7 +16,8 @@
  *                                                          409 needs_file: a download it needs has started
  *   GET  /media/fetch/<key>                                that download's progress
  *   POST /media/song {url, at?, wait?}                     the song a video plays; `{found: false}` when unknown
- *   GET  /files/<key>                                      a file
+ *   GET  /files/<key>                                      a file; `?fit=model`: a picture as a model can be shown it
+ *                                                          (a JPEG copy of one its API would refuse)
  *
  * `wait` is how long a request may queue for its site's request budget; `speculative` marks a request as lower
  * priority than people's (`CallOptions`). Which calls carry them is the tools' choice (index.ts, PRIORITY).
@@ -157,8 +159,10 @@ export interface ReadRequest {
   comments?: number;
   /** Posts: how much to say about each video. */
   video?: "auto" | "summary";
-  /** Pages and raw text: the character to start from. */
+  /** Pages, raw text and PDFs: the character to start from. */
   offset?: number;
+  /** Posts: fetch every picture, not only the first ten (a read of its own in porchkit's cache). */
+  whole?: boolean;
   /** Seconds the read may wait for its site's budget. */
   wait?: number;
 }
@@ -266,29 +270,108 @@ export interface Raw {
 
 /**
  * A social account's profile (`kind: "account"`). Every field may be missing or null: the site says what it says,
- * and nothing fills a gap in (a count it did not give is not zero). `avatar` is a file key of porchkit's (a string,
- * or a `FileRef`), never a URL.
+ * and nothing fills a gap in (a count it did not give is not zero). `id` is `<site>:<the platform's stable id>`, `ids`
+ * the platform's other ids by name (TikTok's `uid`, `sec_uid`). `avatar` is a picture in porchkit's file cache, never a
+ * URL. `links` are the profile's own.
  */
 export interface Account {
   kind: "account";
   source?: string;
   via?: string;
   canonical_url?: string;
+  id?: string | null;
+  ids?: Record<string, string>;
   url?: string | null;
   handle?: string | null;
   name?: string | null;
-  sec_uid?: string | null;
-  uid?: string | null;
   bio?: string | null;
-  avatar?: string | FileRef | null;
-  counts?: { followers?: number | null; following?: number | null; likes?: number | null; videos?: number | null } | null;
+  avatar?: PostImage | null;
+  metrics?: { followers?: number | null; following?: number | null; likes?: number | null; posts?: number | null } | null;
   verified?: boolean | null;
   private?: boolean | null;
+  created_at?: string | null;
+  links?: string[];
   notes?: string[];
   cached?: boolean;
 }
 
-export type ReadAnswer = Post | Page | Raw | Account;
+/** A picture's own URL. `file` is the picture as received; `Porchkit.picture` fetches it as a model can be shown it. */
+export interface Picture {
+  kind: "image";
+  source?: string;
+  via?: string;
+  canonical_url?: string;
+  content_type?: string;
+  width?: number | null;
+  height?: number | null;
+  file: FileRef;
+  notes?: string[];
+  cached?: boolean;
+}
+
+/**
+ * A PDF's own URL: its text, each page under a `[page N]` line, a window at a time as a page's markdown is. The pages
+ * of this window that hold no text to read (a scan, a poster) are in `pictures`.
+ */
+export interface Pdf {
+  kind: "pdf";
+  source?: string;
+  via?: string;
+  canonical_url?: string;
+  title?: string | null;
+  byline?: string | null;
+  pages?: number;
+  text: string;
+  pictures?: { page: number; key: string }[];
+  truncated?: boolean;
+  offset?: number;
+  next_offset?: number | null;
+  total_chars?: number | null;
+  full?: FileRef | null;
+  original?: FileRef | null;
+  notes?: string[];
+  cached?: boolean;
+}
+
+/** An audio or video file's own URL, which porchkit does not download to say so: `/media/*` takes `media_url`. */
+export interface MediaFile {
+  kind: "media";
+  source?: string;
+  via?: string;
+  canonical_url?: string;
+  type: "audio" | "video";
+  content_type?: string;
+  bytes?: number | null;
+  media_url: string;
+  notes?: string[];
+  cached?: boolean;
+}
+
+/** A torrent's page on a tracker: each field is null when the page does not give it. */
+export interface Torrent {
+  kind: "torrent";
+  source?: string;
+  via?: string;
+  canonical_url?: string;
+  id?: string | null;
+  title?: string;
+  submitter?: string | null;
+  submitter_url?: string | null;
+  created_at?: string | null;
+  category?: string | null;
+  info_hash?: string | null;
+  size?: string | null;
+  description?: string;
+  information?: string | null;
+  torrent_url?: string | null;
+  notes?: string[];
+  cached?: boolean;
+}
+
+export type ReadAnswer = Post | Page | Raw | Picture | Pdf | MediaFile | Torrent | Account;
+
+/** The kinds of `ReadAnswer`: an answer of any other kind is one this client does not know. */
+export const READ_KINDS: readonly ReadAnswer["kind"][] = ["post", "page", "raw", "image", "pdf", "media", "torrent", "account"];
 
 /**
  * A file key porchkit answered with, checked before it goes into a URL path. The contract's keys are 32 lowercase
@@ -378,10 +461,19 @@ export class Porchkit {
     return this.json("POST", "/read", req, signal, req.wait);
   }
 
-  /** A whole file from the file cache (a post's image, a poster): its bytes and media type. */
-  async file(key: string, signal?: AbortSignal): Promise<{ bytes: Uint8Array; type: string | null }> {
+  /** A whole file from the file cache: its bytes and media type. */
+  file(key: string, signal?: AbortSignal): Promise<{ bytes: Uint8Array; type: string | null }> {
+    return this.kept(key, "", signal);
+  }
+
+  /** A picture from the file cache as a model can be shown it: a type its API takes, and a size it takes. */
+  picture(key: string, signal?: AbortSignal): Promise<{ bytes: Uint8Array; type: string | null }> {
+    return this.kept(key, "?fit=model", signal);
+  }
+
+  private async kept(key: string, query: string, signal?: AbortSignal): Promise<{ bytes: Uint8Array; type: string | null }> {
     if (!FILE_KEY.test(key)) throw new PorchkitError(0, "bad_answer", "a file key that is not porchkit's");
-    const res = await this.call("GET", `/files/${encodeURIComponent(key)}`, undefined, {}, signal);
+    const res = await this.call("GET", `/files/${encodeURIComponent(key)}${query}`, undefined, {}, signal);
     return { bytes: new Uint8Array(await res.arrayBuffer()), type: res.headers.get("content-type") };
   }
 

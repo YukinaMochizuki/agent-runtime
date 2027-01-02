@@ -1,7 +1,7 @@
 import { z, type ZodRawShape } from "zod";
 import { err, ok, type ToolBundle, type ToolContent, type ToolDef, type ToolResult } from "../../tool.ts";
-import { Porchkit, PorchkitError, type CallOptions, type FetchStatus, type Probe, type ReadAnswer, type ReadRequest, type SheetAnswer, type SheetRequest } from "./client.ts";
-import { emptyRead, readContent, renderRead } from "./read.ts";
+import { Porchkit, PorchkitError, READ_KINDS, type CallOptions, type FetchStatus, type Probe, type ReadAnswer, type ReadRequest, type SheetAnswer, type SheetRequest } from "./client.ts";
+import { emptyRead, MAX_READ_IMAGES, readContent, renderRead } from "./read.ts";
 import {
   BACKGROUND_WORDING,
   describe,
@@ -26,10 +26,11 @@ import {
  * URL and its token, the priority of its runs, which tools) and decides which runs get them. This module reads no
  * environment and keeps no state.
  *
- *   read_link(url, comments?, offset?, video?)   any link through `/read`: a post (with its images AS IMAGES, its
+ *   read_link(url, comments?, offset?, video?, images_from?, links_from?)
+ *                                                any link through `/read`: a post (with its images AS IMAGES, its
  *                                                videos' details, transcript, poster and sheet), a page as markdown,
- *                                                raw text, an account (read.ts); a JavaScript shell is an error, never
- *                                                a page
+ *                                                raw text, a picture, a PDF, a torrent's page, an account (read.ts);
+ *                                                a JavaScript shell is an error, never a page
  *   video_probe(url)                             what a video is, as a few lines
  *   video_subs(url, lang?, from?, to?)           its subtitles as `[mm:ss] line` text, in pages
  *   video_sheet(url, every|count|scene, from?, to?, grid?, source?)
@@ -320,16 +321,19 @@ export function porchkitTools(cfg: PorchkitToolsConfig): ToolBundle {
   const none = (): Record<string, unknown> => ({});
 
   if (want.has("read_link")) {
-    const readLink: ToolDef<{ url: string; comments?: number; offset?: number; video?: "auto" | "summary" }> = {
+    const readLink: ToolDef<{ url: string; comments?: number; offset?: number; video?: "auto" | "summary"; images_from?: number; links_from?: number }> = {
       name: "read_link",
       description:
-        `Read any http(s) link through ${w.relay}: a social post (X, Threads, Instagram, Facebook, Reddit, Bluesky…) comes whole, with its images shown to you, each video's details, transcript, poster and contact sheet, and the post it quotes; an article or any other page comes as markdown; JSON and plain text as they are. ` +
-        "A long page is cut: the answer says the `offset` to read on from (free). `comments`: for a post, how many replies to include (default 0, at most 50). `video`: for a post, \"auto\" (default: details, transcript and frames of short videos), or \"summary\" (only what the post's own data says).",
+        `Read any http(s) link through ${w.relay}: a social post (X, Threads, Instagram, Facebook, Reddit, Bluesky…) comes whole, with its images shown to you, each video's details, transcript, poster and contact sheet, and the post it quotes; an article or any other page comes as markdown; a picture is shown to you; a PDF comes as its text, page by page, its scanned pages as pictures; JSON and any text file as they are. An audio or video file is named, for the video tools. Office files, e-books and archives are not read. ` +
+        "A long page or PDF is cut: the answer says the `offset` to read on from (free). `comments`: for a post, how many replies to include (default 0, at most 50). `video`: for a post, \"auto\" (default: details, transcript and frames of short videos), or \"summary\" (only what the post's own data says). " +
+        `An answer shows at most ${cfg.maxReadImages ?? MAX_READ_IMAGES} images and lists a page's first images and links: \`images_from\` / \`links_from\` go on from the number it says.`,
       inputSchema: {
         url: linkSchema("The link, as it was sent"),
         comments: z.number().int().min(0).max(50).optional().describe("Posts: how many replies to include (0 to 50; default 0)"),
-        offset: z.number().int().min(0).optional().describe("Pages and raw text: the character to start from, as a cut answer says"),
+        offset: z.number().int().min(0).optional().describe("Pages, PDFs and raw text: the character to start from, as a cut answer says"),
         video: z.enum(["auto", "summary"]).optional().describe('Posts: "auto" (default) or "summary"'),
+        images_from: z.number().int().min(1).optional().describe("Posts and PDFs: show the images from this number on. Pages: list only the images, from this number on"),
+        links_from: z.number().int().min(1).optional().describe("Pages: list only the links, from this number on"),
       },
       async handler(a): Promise<ToolResult> {
         // Never speculative: a speculative read leaves out what read_link promises (a video's transcript, its frames).
@@ -343,21 +347,35 @@ export function porchkitTools(cfg: PorchkitToolsConfig): ToolBundle {
           ...(o.wait !== undefined ? { wait: o.wait } : {}),
         };
         const say = (e: unknown) => describeRead(e, { wording: w, ...(cfg.retryHint ? { retryHint: cfg.retryHint } : {}) });
+        const read = (r: ReadRequest) => (cfg.join?.read ? cfg.join.read(r, signal) : porch.read(r, signal));
+        const render = (x: ReadAnswer) =>
+          renderRead(x, {
+            ...(cfg.readOnNote ? { readOnNote: cfg.readOnNote } : {}),
+            ...(cfg.maxReadImages ? { maxImages: cfg.maxReadImages } : {}),
+            ...(w.trackNote !== undefined ? { trackNote: w.trackNote } : {}),
+            ...(a.images_from ? { imagesFrom: a.images_from } : {}),
+            ...(a.links_from ? { linksFrom: a.links_from } : {}),
+          });
         let answer: ReadAnswer;
         try {
-          answer = cfg.join?.read ? await cfg.join.read(req, signal) : await porch.read(req, signal);
+          answer = await read(req);
         } catch (e) {
           return err(say(e));
         }
-        if (!answer || !["post", "page", "raw", "account"].includes(answer.kind)) return err("The media service answered with something it should not have (no kind of answer read_link knows); nothing to show.");
+        if (!answer || !READ_KINDS.includes(answer.kind)) return err("The media service answered with something it should not have (no kind of answer read_link knows); nothing to show.");
         const empty = emptyRead(answer, { offset: a.offset ?? 0 });
         if (empty) return err(say(empty));
-        const content = await readContent(
-          porch,
-          renderRead(answer, { ...(cfg.readOnNote ? { readOnNote: cfg.readOnNote } : {}), ...(cfg.maxReadImages ? { maxImages: cfg.maxReadImages } : {}), ...(w.trackNote !== undefined ? { trackNote: w.trackNote } : {}) }),
-          signal,
-          w,
-        );
+        let rendered = render(answer);
+        if (answer.kind === "post" && a.images_from && rendered.unfetched) {
+          // porchkit fetches a post's first ten pictures, and every one only for a read that asks: this one does now.
+          try {
+            const whole = await read({ ...req, whole: true });
+            if (whole?.kind === "post") rendered = render((answer = whole));
+          } catch {
+            // The first read still answers, and says which images it lacks.
+          }
+        }
+        const content = await readContent(porch, rendered, signal, w);
         // Used: it goes into the turn now, unless whoever called has given up on it.
         if (!signal?.aborted) cfg.onAnswer?.({ via: "read", url: a.url, answer });
         return { content };

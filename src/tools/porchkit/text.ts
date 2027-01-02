@@ -233,10 +233,14 @@ export function describeRead(e: unknown, opts: DescribeReadOptions = {}): string
     case "unsupported_type": {
       // The contract names the type in `content_type`.
       const type = typeof e.body.content_type === "string" && e.body.content_type ? e.body.content_type : undefined;
-      return `That link leads to ${type ? `a file of type ${type}` : "a kind of file"}, which read_link does not read: it reads posts, web pages, JSON and plain text. ${type ? "" : `(${detail}) `}Say what it is rather than guessing at what is in it.`;
+      // A type it does read, in a file that does not open.
+      if (e.body.opens === false) return `That link leads to a ${type === "application/pdf" ? "PDF" : "picture"} that could not be opened: ${detail} Say so rather than guessing at what is in it.`;
+      return `That link leads to ${type ? `a file of type ${type}` : "a kind of file"}, which read_link does not read: it reads posts, web pages, pictures, PDFs and text files. (${detail}) Say what it is rather than guessing at what is in it.`;
     }
     case "not_found":
       return `Nothing to read there: ${detail}`;
+    case "too_large":
+      return `That link leads to a file too large to read: ${detail}`;
     case "upstream_shell":
       return `${READ_SHELL} Say it couldn't be read.`;
     case "upstream_blocked":
