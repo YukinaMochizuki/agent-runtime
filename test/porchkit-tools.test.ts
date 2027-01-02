@@ -17,12 +17,18 @@ import {
   songText,
   subsText,
   type PorchkitToolsConfig,
+  type PostImage,
   type ReadAnswer,
 } from "../src/tools/porchkit/index.ts";
+// One answer of every kind as porchkit's own models write it (porchkit `read/models.py`, dumped with made-up data), so a
+// field this client names differently shows here.
+import ANSWERS from "./porchkit-answers.json";
 
 // A one-pixel JPEG's bytes stand in for every image the fake serves.
 const JPEG = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46, 0, 1, 0xff, 0xd9]);
 const KEY = "0123456789abcdef0123456789abcdef";
+/** The file key of a picture the relay serves in a type models do not take. */
+const AVIF_KEY = "a".repeat(32);
 const SHEET_ID = "fedcba9876543210fedcba9876543210";
 const TOKEN = "test-token";
 
@@ -38,11 +44,13 @@ const VIDEO_PAGE = "https://video.example.com/page-with-only-a-video";
 const GALLERY = "https://photos.example.com/gallery";
 const READ_ON = "https://news.example.com/long";
 const CJK_PAGE = "https://news.example.jp/short";
+const OF = (kind: keyof typeof ANSWERS) => ANSWERS[kind].canonical_url;
 const SIGNED = "https://signed.example.com/s/";
 
 interface Call {
   method: string;
   path: string;
+  query: string;
   body: Record<string, unknown>;
   authed: boolean;
 }
@@ -64,7 +72,7 @@ class FakePorchkit {
     const text = req.method === "POST" ? await req.text() : "";
     const body = (text ? JSON.parse(text) : {}) as Record<string, unknown>;
     const authed = req.headers.get("authorization") === `Bearer ${TOKEN}`;
-    this.calls.push({ method: req.method, path: u.pathname, body, authed });
+    this.calls.push({ method: req.method, path: u.pathname, query: u.search, body, authed });
     if (!authed) return Response.json({ error: "unauthorized", detail: "no valid bearer token" }, { status: 401 });
     const url = body.url as string | undefined;
     if (url === BUSY) return Response.json({ error: "rate_limited", detail: "budget used", reason: "budget" }, { status: 429, headers: { "retry-after": "180" } });
@@ -72,7 +80,7 @@ class FakePorchkit {
     if (url === BLOCKED) return Response.json({ error: "upstream_blocked", detail: "the site answered a bot check" }, { status: 502 });
     switch (u.pathname) {
       case "/read":
-        return Response.json(this.read(url!));
+        return Response.json(this.read(url!, body.whole === true));
       case "/media/probe":
         return Response.json({ id: "x:abc", extractor: "example", title: "An example clip", uploader: "Example Channel", upload_date: "20260101", duration: 75, width: 1280, height: 720, subtitles: ["en"], auto_captions: [] });
       case "/media/subs":
@@ -87,10 +95,14 @@ class FakePorchkit {
       this.needsFile--;
       return Response.json({ key: KEY, state: this.needsFile > 0 ? "downloading" : "done", bytes: 1_000_000, total: 2_000_000 });
     }
+    if (u.pathname === `/files/${AVIF_KEY}`) return new Response(JPEG, { headers: { "content-type": "image/avif" } });
     if (u.pathname.startsWith("/media/sheets/") || u.pathname.startsWith("/files/")) return new Response(JPEG, { headers: { "content-type": "image/jpeg" } });
     return Response.json({ error: "not_found", detail: "no such path" }, { status: 404 });
   }
-  read(url: string): ReadAnswer {
+  read(url: string, whole = false): ReadAnswer {
+    const real = Object.values(ANSWERS).find((a) => a.canonical_url === url) as ReadAnswer | undefined;
+    if (real?.kind === "post" && whole) return { ...real, notes: [], media: real.media!.map((m, i) => ({ ...m, key: String(i).padStart(32, "0") }) as PostImage) };
+    if (real) return real;
     if (url === POST)
       return {
         kind: "post",
@@ -155,6 +167,124 @@ describe("read_link", () => {
     expect(JSON.stringify(r)).not.toContain("/files/");
     expect(fake.of("/read")[0]!.body).toEqual({ url: POST });
     expect(fake.calls.every((c) => c.authed)).toBe(true);
+  });
+
+  test("every kind porchkit answers is shown, by the fields it really has", async () => {
+    const said = async (kind: keyof typeof ANSWERS) => {
+      const r = await call("read_link", { url: OF(kind) });
+      expect(r.isError).toBeFalsy();
+      return { text: (r.content[0] as { text: string }).text, labels: r.content.slice(1).flatMap((c) => (c.type === "text" ? [c.text] : [])), images: images(r).length };
+    };
+    expect(await said("raw")).toEqual({ text: "Raw text (text/yaml) from https://example.com/config.yaml:\n\nexample: true", labels: [], images: 0 });
+    expect(await said("image")).toEqual({
+      text: "A picture (image/heic, 3024x4032, 3.0 MB): image 1\nLink: https://example.com/poster.heic\n\n(1 image(s) follow, in order.)",
+      labels: ["[image 1: the picture at the link]"],
+      images: 1,
+    });
+    expect(await said("pdf")).toEqual({
+      text: [
+        "PDF: Programme (6 pages)",
+        "By Example Hall",
+        "Link: https://example.com/programme.pdf",
+        "",
+        "[page 1]",
+        "Doors open at six.",
+        "",
+        "[page 2]",
+        "(no text here: see the picture of this page)",
+        "",
+        "Pages with little or no text of their own, as pictures: page 2: image 1",
+        "",
+        "…(cut at character 84 of 394. To read on, call read_link again with offset: 84 (free: it comes from the cache).)",
+        "",
+        "(1 image(s) follow, in order.)",
+      ].join("\n"),
+      labels: ["[image 1: page 2 of the PDF]"],
+      images: 1,
+    });
+    expect((await said("media")).text).toBe(
+      "This link is a video file (video/mp4, 1.0 MB), not a page. Nothing of it was read: video_probe (its length and details), video_sheet (its frames) and video_song (the song it plays) open it, with url: https://example.com/clip.mp4",
+    );
+    expect((await said("torrent")).text).toBe(
+      [
+        "Torrent on nyaa: Example torrent",
+        "submitted by example_user · 2026-12-14 10:00 UTC · Audio - Lossless · 330.7 MiB",
+        "Link: https://nyaa.si/view/1234567",
+        "Submitter: https://nyaa.si/user/example_user",
+        "Information: https://example.com/about",
+        "Info hash: 0123456789abcdef0123456789abcdef01234567",
+        "Torrent file: https://nyaa.si/download/1234567.torrent",
+        "",
+        "An example.",
+      ].join("\n"),
+    );
+    const account = await said("account");
+    expect(account.text).toContain("1,200 followers · 34 following · 56,000 likes (not given: posts)");
+    expect(account.text).toContain("IDs: tiktok:6800000000000000001, uid 6800000000000000001, sec_uid MS4wExample\nCreated: 2020-01-02 03:04 UTC");
+    expect(account.text).toContain("Links: https://example.com/me");
+    expect(account.labels).toEqual(["[image 1: Example Dancer (@example)'s avatar]"]);
+    expect(fake.calls.some((c) => c.path.startsWith("/files/"))).toBe(true);
+  });
+
+  test("a post's images past the 8th: images_from shows them under the same numbers, and has porchkit fetch those it did not", async () => {
+    const first = await call("read_link", { url: OF("post") });
+    expect(images(first)).toHaveLength(8);
+    expect(textOf(first)).toContain("(4 more image(s) not shown: one read_link returns at most 8. Call it again with images_from: 9, and the same other arguments, for the next.)");
+    const next = await call("read_link", { url: OF("post"), images_from: 9 });
+    expect(images(next)).toHaveLength(4);
+    expect(textOf(next)).toContain("Image 8: not shown in this answer (800x600)\nImage 9: image 9 (800x600)");
+    expect(textOf(next)).toContain("[image 12: picture 12 of the post]");
+    expect(fake.of("/read").map((c) => c.body.whole)).toEqual([undefined, undefined, true]);
+    // All fetched already: no second read.
+    fake.calls = [];
+    expect(images(await call("read_link", { url: OF("post"), images_from: 3 }, { maxReadImages: 4 }))).toHaveLength(4);
+    expect(fake.of("/read")).toHaveLength(1);
+    expect(textOf(await call("read_link", { url: OF("post"), images_from: 40 }))).toContain("(There is no image from number 40 on.)");
+  });
+
+  test("a post's pictures keep their numbers whether or not its video's contact sheet is in the answer", () => {
+    const key = (n: number) => String(n).padStart(32, "0");
+    const post = (sheet: boolean): ReadAnswer => ({
+      kind: "post",
+      text: "",
+      media: [
+        { type: "video", media_url: VIDEO, poster: { key: key(50) }, ...(sheet ? { sheet: { id: "a", sheets: [{ url: "/media/sheets/a/0.jpg" }] } } : {}) },
+        ...Array.from({ length: 10 }, (_, i) => ({ type: "image" as const, key: key(i + 1) })),
+      ],
+    });
+    const labels = (sheet: boolean, imagesFrom?: number) => renderRead(post(sheet), { ...(imagesFrom ? { imagesFrom } : {}) }).images.map((i) => `${i.n} ${i.label}`);
+    expect(labels(true)).toEqual(Array.from({ length: 8 }, (_, i) => `${i + 1} picture ${i + 1} of the post`));
+    const rest = ["9 picture 9 of the post", "10 picture 10 of the post", "11 video 1's poster (its still image)"];
+    expect(labels(false, 9)).toEqual(rest);
+    expect(labels(true, 9)).toEqual([...rest, "12 video 1's contact sheet"]);
+  });
+
+  test("images asked for that the media service did not fetch are said to be that, not to be no images", () => {
+    const r = renderRead({ kind: "post", text: "", media: [{ type: "image", key: KEY }, { type: "image", key: null }] }, { imagesFrom: 2 });
+    expect(r.text).toContain("Image 2: not fetched by the media service");
+    expect(r.text).not.toContain("There is no image");
+  });
+
+  test("a page's images and links past the first listed, without its text again", async () => {
+    const t = textOf(await call("read_link", { url: OF("page") }));
+    expect(t).toContain("The text of the page.");
+    expect(t).toContain("https://news.example.com/10.jpg …and 2 more: read_link again with images_from: 11 lists them");
+    expect(t).toContain("Links (1 to 30 of 135): https://news.example.com/1 ");
+    const links = textOf(await call("read_link", { url: OF("page"), links_from: 31 }));
+    expect(links).not.toContain("The text of the page.");
+    expect(links).not.toContain(".jpg");
+    expect(links).toContain("Links (31 to 130 of 135): https://news.example.com/31 ");
+    expect(links).toEndWith("…and 5 more: read_link again with links_from: 131 lists them");
+    expect(textOf(await call("read_link", { url: OF("page"), images_from: 11 }))).toEndWith("(11 to 12 of 12): https://news.example.com/11.jpg https://news.example.com/12.jpg");
+    expect(textOf(await call("read_link", { url: OF("page"), images_from: 99 }))).toEndWith("the page has 12, so there is none from number 99 on.");
+  });
+
+  test("an image is asked for as a model can be shown it, and one in a type it cannot be is said, never sent", async () => {
+    const post: ReadAnswer = { kind: "post", text: "", media: [{ type: "image", key: AVIF_KEY }, { type: "image", key: KEY }] };
+    const r = await call("read_link", { url: POST }, { join: { read: async () => post } });
+    expect(images(r)).toHaveLength(1);
+    expect(textOf(r)).toContain("[image 1: picture 1 of the post] could not be read back: it is a file of type image/avif, which cannot be shown to you.");
+    expect(fake.calls.filter((c) => c.path.startsWith("/files/")).every((c) => c.query === "?fit=model")).toBe(true);
   });
 
   test("a cut page says how to read on, and the host's note after it", async () => {
@@ -439,7 +569,13 @@ describe("text", () => {
 
   test("describe: neutral wording by default", () => {
     expect(describeError(new PorchkitError(401, "unauthorized", "x"))).toBe("The media service refused this agent's credentials; whoever runs it needs to check its token. Nothing was fetched.");
-    expect(describeRead(new PorchkitError(415, "unsupported_type", "binary", { content_type: "application/pdf" }))).toStartWith("That link leads to a file of type application/pdf, which read_link does not read");
+    expect(describeRead(new PorchkitError(415, "unsupported_type", "application/zip, which /read does not read", { content_type: "application/zip" }))).toBe(
+      "That link leads to a file of type application/zip, which read_link does not read: it reads posts, web pages, pictures, PDFs and text files. (application/zip, which /read does not read.) Say what it is rather than guessing at what is in it.",
+    );
+    expect(describeRead(new PorchkitError(415, "unsupported_type", "the PDF does not open: it is damaged", { content_type: "application/pdf", opens: false }))).toBe(
+      "That link leads to a PDF that could not be opened: the PDF does not open: it is damaged. Say so rather than guessing at what is in it.",
+    );
+    expect(describeRead(new PorchkitError(413, "too_large", "a picture over 10 MB"))).toBe("That link leads to a file too large to read: a picture over 10 MB.");
   });
 
   test("songText without a track note; subsText cuts with where to read on", () => {
